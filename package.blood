@@ -1,0 +1,11 @@
+/// Five production-domain formal state machines in Blood v0.0.23 (`pkg/verify`).
+/// Zero host capabilities (`caps: []`) outside pure model checking and test harness assertions.
+Package {
+    name: "blood_verify_patterns"
+    toolchain: "0.0.23"
+    caps: []
+    test_caps: [.Clock, .Scheduler, .Stdio]
+    deps: [
+        Dep { name: "verify", source: .Blood }
+    ]
+}

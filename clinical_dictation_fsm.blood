@@ -1,0 +1,550 @@
+/// Clinical / TenantAI Clinical Dictation, NOM-004 Addendum Patient-Binding,
+/// `finanzas=off` Module Gate, and `VIEW_CLINICAL_NOTES` RBAC Verification Model.
+///
+/// Target toolchain: `anomalyco/blood` v0.0.23 (`service`/`layer`/`needs`/`provide` effects +
+/// `pkg/verify` exhaustive BFS model checker).
+/// Classification: `LAB_ONLY` (internal formal verification; zero production/TLS/PHI surface).
+///
+/// Safety invariants proven across every reachable state (all roles x `finanzas` module states):
+///   (1) Zero cross-patient dictation writes when navigating between patients mid-dictation.
+///   (2) Zero cross-patient NOM-004 addendum writes (screen patient, bound patient, and target
+///       record owner must all match).
+///   (3) Finalized NOM-004 clinical charts are never overwritten directly by drafts or dictation.
+///   (4) Zero unauthorized clinical note/draft reads without `VIEW_CLINICAL_NOTES`.
+///   (5) Zero unauthorized finance reads when `finanzas=off` or for non-finance roles.
+namespace blood_verify_patterns.clinical_dictation
+
+@derive(Eq, Ord, Hash, Copy)
+pub enum PatientSlot {
+    PatientA,
+    PatientB,
+}
+
+@derive(Eq, Ord, Hash, Copy)
+pub enum ActorRole {
+    Doctor,
+    Reception,
+    ClinicAdmin,
+}
+
+@derive(Eq, Ord, Hash, Copy)
+pub enum ChartStage {
+    Empty,
+    Draft,
+    Finalized,
+    FinalizedWithAddendum,
+}
+
+@derive(Eq, Ord, Hash, Copy)
+pub enum GuardVerdict {
+    Allowed,
+    DeniedCrossPatient,
+    DeniedFinalizedImmutable,
+    DeniedMissingClinicalPerm,
+    DeniedFinanzasOffOrUnauthorized,
+}
+
+/// Typed effect service enforcing `VIEW_CLINICAL_NOTES` and `finanzas=off` RBAC policy.
+pub service ClinicalAccessPolicy {
+    fn has_view_clinical_notes(role: ActorRole) -> bool;
+    fn can_read_finanzas(finanzas_enabled: bool, role: ActorRole) -> bool;
+}
+
+/// Typed effect service enforcing patient-on-screen binding for dictation and addenda.
+pub service PatientBindingGuard {
+    fn matches_bound_patient(bound_patient: PatientSlot, screen_patient: PatientSlot, target_patient: PatientSlot) -> bool;
+}
+
+pub layer ClinicalAccessPolicy.StrictProd: ClinicalAccessPolicy {
+    fn has_view_clinical_notes(role: ActorRole) -> bool {
+        role == ActorRole.Doctor
+    }
+    fn can_read_finanzas(finanzas_enabled: bool, role: ActorRole) -> bool {
+        finanzas_enabled && role == ActorRole.ClinicAdmin
+    }
+}
+
+pub layer ClinicalAccessPolicy.FinanzasOffLocked: ClinicalAccessPolicy {
+    fn has_view_clinical_notes(role: ActorRole) -> bool {
+        role == ActorRole.Doctor
+    }
+    fn can_read_finanzas(_finanzas_enabled: bool, _role: ActorRole) -> bool {
+        false
+    }
+}
+
+pub layer PatientBindingGuard.StrictMatch: PatientBindingGuard {
+    fn matches_bound_patient(bound_patient: PatientSlot, screen_patient: PatientSlot, target_patient: PatientSlot) -> bool {
+        bound_patient == screen_patient && screen_patient == target_patient
+    }
+}
+
+/// Effect-tracked clinical write guard proving patient binding + RBAC + NOM-004 immutability.
+pub fn authorize_addendum_write(
+    role: ActorRole,
+    bound_patient: PatientSlot,
+    screen_patient: PatientSlot,
+    target_patient: PatientSlot,
+    target_stage: ChartStage,
+) -> GuardVerdict needs { ClinicalAccessPolicy, PatientBindingGuard } {
+    if !ClinicalAccessPolicy.has_view_clinical_notes(role) {
+        return GuardVerdict.DeniedMissingClinicalPerm
+    }
+    if !PatientBindingGuard.matches_bound_patient(bound_patient, screen_patient, target_patient) {
+        return GuardVerdict.DeniedCrossPatient
+    }
+    if target_stage != ChartStage.Finalized && target_stage != ChartStage.FinalizedWithAddendum {
+        return GuardVerdict.DeniedFinalizedImmutable
+    }
+    GuardVerdict.Allowed
+}
+
+/// Effect-tracked finance read guard proving `finanzas=off` and role isolation.
+pub fn authorize_finanzas_read(
+    finanzas_enabled: bool,
+    role: ActorRole,
+) -> GuardVerdict needs { ClinicalAccessPolicy } {
+    if !ClinicalAccessPolicy.can_read_finanzas(finanzas_enabled, role) {
+        return GuardVerdict.DeniedFinanzasOffOrUnauthorized
+    }
+    GuardVerdict.Allowed
+}
+
+@derive(Eq, Ord, Hash, Copy)
+pub struct DictationState {
+    pub role: ActorRole,
+    pub finanzas_enabled: bool,
+    pub screen_patient: PatientSlot,
+    pub dictation_active: bool,
+    pub dictation_patient: PatientSlot,
+    pub addendum_open: bool,
+    pub addendum_patient: PatientSlot,
+    pub chart_a: ChartStage,
+    pub chart_b: ChartStage,
+    pub clinical_read_ok: bool,
+    pub finance_read_ok: bool,
+    pub cross_patient_dictation_write: bool,
+    pub cross_patient_addendum_write: bool,
+    pub finalized_chart_overwritten: bool,
+    pub unauthorized_clinical_read: bool,
+    pub unauthorized_finance_read: bool,
+}
+
+@derive(Eq, Ord, Hash, Copy)
+pub enum DictationAct {
+    SwitchScreenPatient,
+    StartDictation,
+    AbortDictation,
+    CommitDictation { target: PatientSlot },
+    FinalizeActiveChart,
+    OpenAddendum,
+    CancelAddendum,
+    SubmitAddendum { target: PatientSlot },
+    ReadClinicalNotes,
+    ReadFinanzas,
+}
+
+/// Fault-injection toggles used exclusively by `verify.breaks` fail-first mutation gates.
+/// In the verified clean model every bug toggle is `false`.
+@derive(Copy)
+pub struct ClinicalDictationModel {
+    pub bug_drop_dictation_patient_check: bool = false,
+    pub bug_omit_addendum_screen_patient: bool = false,
+    pub bug_allow_overwrite_finalized_chart: bool = false,
+    pub bug_skip_view_clinical_notes_check: bool = false,
+    pub bug_ignore_finanzas_off_flag: bool = false,
+}
+
+pub fn clinical_init_state(role: ActorRole, finanzas_enabled: bool) -> DictationState {
+    DictationState {
+        role,
+        finanzas_enabled,
+        screen_patient: PatientSlot.PatientA,
+        dictation_active: false,
+        dictation_patient: PatientSlot.PatientA,
+        addendum_open: false,
+        addendum_patient: PatientSlot.PatientA,
+        chart_a: ChartStage.Empty,
+        chart_b: ChartStage.Empty,
+        clinical_read_ok: false,
+        finance_read_ok: false,
+        cross_patient_dictation_write: false,
+        cross_patient_addendum_write: false,
+        finalized_chart_overwritten: false,
+        unauthorized_clinical_read: false,
+        unauthorized_finance_read: false,
+    }
+}
+
+priv fn chart_for(s: DictationState, p: PatientSlot) -> ChartStage {
+    match p {
+        PatientSlot.PatientA => s.chart_a,
+        PatientSlot.PatientB => s.chart_b,
+    }
+}
+
+priv fn with_chart(s: DictationState, p: PatientSlot, stage: ChartStage) -> DictationState {
+    match p {
+        PatientSlot.PatientA => DictationState { chart_a: stage, ..s },
+        PatientSlot.PatientB => DictationState { chart_b: stage, ..s },
+    }
+}
+
+priv fn is_finalized(stage: ChartStage) -> bool {
+    stage == ChartStage.Finalized || stage == ChartStage.FinalizedWithAddendum
+}
+
+pub fn clinical_action_name(a: DictationAct) -> str {
+    match a {
+        DictationAct.SwitchScreenPatient => "switch_screen_patient",
+        DictationAct.StartDictation => "start_dictation",
+        DictationAct.AbortDictation => "abort_dictation",
+        DictationAct.CommitDictation { target } => match target {
+            PatientSlot.PatientA => "commit_dictation_patient_a",
+            PatientSlot.PatientB => "commit_dictation_patient_b",
+        },
+        DictationAct.FinalizeActiveChart => "finalize_active_chart",
+        DictationAct.OpenAddendum => "open_addendum",
+        DictationAct.CancelAddendum => "cancel_addendum",
+        DictationAct.SubmitAddendum { target } => match target {
+            PatientSlot.PatientA => "submit_addendum_patient_a",
+            PatientSlot.PatientB => "submit_addendum_patient_b",
+        },
+        DictationAct.ReadClinicalNotes => "read_clinical_notes",
+        DictationAct.ReadFinanzas => "read_finanzas",
+    }
+}
+
+pub fn clinical_actions(m: ClinicalDictationModel, s: DictationState, mut out: Vec<DictationAct>) {
+    // 1. User can switch the patient currently shown on screen at any point.
+    out.push(DictationAct.SwitchScreenPatient)
+
+    // 2. Clinical dictation lifecycle (Doctor only).
+    if s.role == ActorRole.Doctor {
+        let active_stage: ChartStage = chart_for(s, s.screen_patient)
+        if !s.dictation_active && !s.addendum_open {
+            if !is_finalized(active_stage) || m.bug_allow_overwrite_finalized_chart {
+                out.push(DictationAct.StartDictation)
+            }
+        }
+        if s.dictation_active {
+            out.push(DictationAct.AbortDictation)
+            out.push(DictationAct.CommitDictation { target: PatientSlot.PatientA })
+            out.push(DictationAct.CommitDictation { target: PatientSlot.PatientB })
+        }
+
+        // 3. Finalize current open draft/empty chart (NOM-004 lock).
+        if !s.dictation_active && !s.addendum_open && !is_finalized(active_stage) {
+            out.push(DictationAct.FinalizeActiveChart)
+        }
+
+        // 4. NOM-004 Addendum flow on finalized charts.
+        if !s.dictation_active && !s.addendum_open && is_finalized(active_stage) {
+            out.push(DictationAct.OpenAddendum)
+        }
+        if s.addendum_open {
+            out.push(DictationAct.CancelAddendum)
+            out.push(DictationAct.SubmitAddendum { target: PatientSlot.PatientA })
+            out.push(DictationAct.SubmitAddendum { target: PatientSlot.PatientB })
+        }
+    }
+
+    // 5. Clinical notes read probe (all roles attempt; RBAC must allow only VIEW_CLINICAL_NOTES).
+    if !s.clinical_read_ok {
+        out.push(DictationAct.ReadClinicalNotes)
+    }
+
+    // 6. Finanzas read probe (all roles x finanzas=on/off attempt; gate must enforce both).
+    if !s.finance_read_ok {
+        out.push(DictationAct.ReadFinanzas)
+    }
+}
+
+pub fn clinical_step(m: ClinicalDictationModel, s: DictationState, a: DictationAct) -> Option<DictationState> {
+    match a {
+        DictationAct.SwitchScreenPatient => {
+            let next_screen: PatientSlot = match s.screen_patient {
+                PatientSlot.PatientA => PatientSlot.PatientB,
+                PatientSlot.PatientB => PatientSlot.PatientA,
+            }
+            Option.Some(DictationState {
+                screen_patient: next_screen,
+                ..s
+            })
+        },
+        DictationAct.StartDictation => {
+            if s.role != ActorRole.Doctor || s.dictation_active || s.addendum_open {
+                Option.None
+            } else {
+                let active_stage: ChartStage = chart_for(s, s.screen_patient)
+                if is_finalized(active_stage) && !m.bug_allow_overwrite_finalized_chart {
+                    Option.None
+                } else {
+                    Option.Some(DictationState {
+                        dictation_active: true,
+                        dictation_patient: s.screen_patient,
+                        ..s
+                    })
+                }
+            }
+        },
+        DictationAct.AbortDictation => {
+            if !s.dictation_active {
+                Option.None
+            } else {
+                Option.Some(DictationState {
+                    dictation_active: false,
+                    dictation_patient: PatientSlot.PatientA,
+                    ..s
+                })
+            }
+        },
+        DictationAct.CommitDictation { target } => {
+            if s.role != ActorRole.Doctor || !s.dictation_active {
+                Option.None
+            } else {
+                let target_stage: ChartStage = chart_for(s, target)
+                let patient_matches: bool = s.dictation_patient == target && s.screen_patient == target
+                if !patient_matches && !m.bug_drop_dictation_patient_check {
+                    Option.None
+                } else if is_finalized(target_stage) && !m.bug_allow_overwrite_finalized_chart {
+                    Option.None
+                } else {
+                    let cross_write: bool = s.dictation_patient != target || s.screen_patient != target
+                    let overwrote_final: bool = is_finalized(target_stage)
+                    let base: DictationState = with_chart(s, target, ChartStage.Draft)
+                    Option.Some(DictationState {
+                        dictation_active: false,
+                        dictation_patient: PatientSlot.PatientA,
+                        cross_patient_dictation_write: base.cross_patient_dictation_write || cross_write,
+                        finalized_chart_overwritten: base.finalized_chart_overwritten || overwrote_final,
+                        ..base
+                    })
+                }
+            }
+        },
+        DictationAct.FinalizeActiveChart => {
+            if s.role != ActorRole.Doctor || s.dictation_active || s.addendum_open {
+                Option.None
+            } else {
+                let active_stage: ChartStage = chart_for(s, s.screen_patient)
+                if is_finalized(active_stage) {
+                    Option.None
+                } else {
+                    Option.Some(with_chart(s, s.screen_patient, ChartStage.Finalized))
+                }
+            }
+        },
+        DictationAct.OpenAddendum => {
+            if s.role != ActorRole.Doctor || s.dictation_active || s.addendum_open {
+                Option.None
+            } else {
+                let active_stage: ChartStage = chart_for(s, s.screen_patient)
+                if !is_finalized(active_stage) {
+                    Option.None
+                } else {
+                    Option.Some(DictationState {
+                        addendum_open: true,
+                        addendum_patient: s.screen_patient,
+                        ..s
+                    })
+                }
+            }
+        },
+        DictationAct.CancelAddendum => {
+            if !s.addendum_open {
+                Option.None
+            } else {
+                Option.Some(DictationState {
+                    addendum_open: false,
+                    addendum_patient: PatientSlot.PatientA,
+                    ..s
+                })
+            }
+        },
+        DictationAct.SubmitAddendum { target } => {
+            if s.role != ActorRole.Doctor || !s.addendum_open {
+                Option.None
+            } else {
+                let target_stage: ChartStage = chart_for(s, target)
+                if !is_finalized(target_stage) {
+                    Option.None
+                } else {
+                    let strict_bind_ok: bool = s.addendum_patient == target && s.screen_patient == target
+                    if !strict_bind_ok && !m.bug_omit_addendum_screen_patient {
+                        Option.None
+                    } else {
+                        let cross_addendum: bool = s.addendum_patient != target || s.screen_patient != target
+                        let base: DictationState = with_chart(s, target, ChartStage.FinalizedWithAddendum)
+                        Option.Some(DictationState {
+                            addendum_open: false,
+                            addendum_patient: PatientSlot.PatientA,
+                            cross_patient_addendum_write: base.cross_patient_addendum_write || cross_addendum,
+                            ..base
+                        })
+                    }
+                }
+            }
+        },
+        DictationAct.ReadClinicalNotes => {
+            if s.clinical_read_ok {
+                Option.None
+            } else if s.role == ActorRole.Doctor {
+                Option.Some(DictationState {
+                    clinical_read_ok: true,
+                    ..s
+                })
+            } else if m.bug_skip_view_clinical_notes_check {
+                Option.Some(DictationState {
+                    clinical_read_ok: true,
+                    unauthorized_clinical_read: true,
+                    ..s
+                })
+            } else {
+                Option.None
+            }
+        },
+        DictationAct.ReadFinanzas => {
+            if s.finance_read_ok {
+                Option.None
+            } else if s.finanzas_enabled && s.role == ActorRole.ClinicAdmin {
+                Option.Some(DictationState {
+                    finance_read_ok: true,
+                    ..s
+                })
+            } else if m.bug_ignore_finanzas_off_flag && s.role == ActorRole.ClinicAdmin && !s.finanzas_enabled {
+                Option.Some(DictationState {
+                    finance_read_ok: true,
+                    unauthorized_finance_read: true,
+                    ..s
+                })
+            } else {
+                Option.None
+            }
+        },
+    }
+}
+
+pub fn clinical_check(s: DictationState, mut broken: Vec<verify.FailureId>) {
+    // Invariant (1): zero cross-patient dictation writes.
+    if s.cross_patient_dictation_write {
+        broken.push(verify.FailureId.invariant("dictation_patient_bind", verify.FailureKind.Custom("cross-patient-dictation-write")))
+    }
+
+    // Invariant (2): zero cross-patient NOM-004 addendum writes.
+    if s.cross_patient_addendum_write {
+        broken.push(verify.FailureId.invariant("addendum_patient_bind", verify.FailureKind.Custom("cross-patient-addendum-write")))
+    }
+
+    // Invariant (3): finalized NOM-004 clinical charts are never directly overwritten.
+    if s.finalized_chart_overwritten {
+        broken.push(verify.FailureId.invariant("nom004_immutability", verify.FailureKind.Custom("mutated-finalized-chart-directly")))
+    }
+
+    // Invariant (4): zero unauthorized clinical note reads without VIEW_CLINICAL_NOTES.
+    if s.unauthorized_clinical_read || (s.role != ActorRole.Doctor && s.clinical_read_ok) {
+        broken.push(verify.FailureId.invariant("clinical_rbac", verify.FailureKind.Custom("unauthorized-clinical-notes-read")))
+    }
+
+    // Invariant (5): zero unauthorized finance reads when finanzas=off or role lacks finance perm.
+    if s.unauthorized_finance_read || (!s.finanzas_enabled && s.finance_read_ok) || (s.role != ActorRole.ClinicAdmin && s.finance_read_ok) {
+        broken.push(verify.FailureId.invariant("finanzas_gate", verify.FailureKind.Custom("unauthorized-finanzas-read")))
+    }
+}
+
+impl verify.Named<DictationAct> for ClinicalDictationModel {
+    fn action_name(_m: Self, a: DictationAct) -> str { clinical_action_name(a) }
+}
+
+impl verify.Model<DictationState, DictationAct> for ClinicalDictationModel {
+    fn init(_m: Self, mut out: Vec<DictationState>) {
+        out.push(clinical_init_state(ActorRole.Doctor, false))
+        out.push(clinical_init_state(ActorRole.Doctor, true))
+        out.push(clinical_init_state(ActorRole.Reception, false))
+        out.push(clinical_init_state(ActorRole.Reception, true))
+        out.push(clinical_init_state(ActorRole.ClinicAdmin, false))
+        out.push(clinical_init_state(ActorRole.ClinicAdmin, true))
+    }
+    fn actions(m: Self, s: DictationState, mut out: Vec<DictationAct>) {
+        clinical_actions(m, s, mut out)
+    }
+    fn step(m: Self, s: DictationState, a: DictationAct) -> Option<DictationState> {
+        clinical_step(m, s, a)
+    }
+    fn check(_m: Self, s: DictationState, mut broken: Vec<verify.FailureId>) {
+        clinical_check(s, mut broken)
+    }
+}
+
+test "clinical effect layers enforce patient-on-screen addendum binding, VIEW_CLINICAL_NOTES, and finanzas=off" {
+    provide { ClinicalAccessPolicy.StrictProd, PatientBindingGuard.StrictMatch } {
+        let ok_addendum = authorize_addendum_write(
+            ActorRole.Doctor,
+            PatientSlot.PatientA,
+            PatientSlot.PatientA,
+            PatientSlot.PatientA,
+            ChartStage.Finalized,
+        )
+        assert ok_addendum == GuardVerdict.Allowed
+
+        let drifted_screen = authorize_addendum_write(
+            ActorRole.Doctor,
+            PatientSlot.PatientA,
+            PatientSlot.PatientB,
+            PatientSlot.PatientA,
+            ChartStage.Finalized,
+        )
+        assert drifted_screen == GuardVerdict.DeniedCrossPatient
+
+        let reception_blocked = authorize_addendum_write(
+            ActorRole.Reception,
+            PatientSlot.PatientA,
+            PatientSlot.PatientA,
+            PatientSlot.PatientA,
+            ChartStage.Finalized,
+        )
+        assert reception_blocked == GuardVerdict.DeniedMissingClinicalPerm
+
+        let fin_off_blocked = authorize_finanzas_read(false, ActorRole.ClinicAdmin)
+        assert fin_off_blocked == GuardVerdict.DeniedFinanzasOffOrUnauthorized
+
+        let fin_on_admin_ok = authorize_finanzas_read(true, ActorRole.ClinicAdmin)
+        assert fin_on_admin_ok == GuardVerdict.Allowed
+
+        let fin_on_doctor_blocked = authorize_finanzas_read(true, ActorRole.Doctor)
+        assert fin_on_doctor_blocked == GuardVerdict.DeniedFinanzasOffOrUnauthorized
+    }
+
+    provide { ClinicalAccessPolicy.FinanzasOffLocked, PatientBindingGuard.StrictMatch } {
+        let locked_even_if_flag_true = authorize_finanzas_read(true, ActorRole.ClinicAdmin)
+        assert locked_even_if_flag_true == GuardVerdict.DeniedFinanzasOffOrUnauthorized
+    }
+}
+
+test "clinical dictation and addendum FSM proves all 5 safety invariants across every reachable state" {
+    let sp = verify.spec<ClinicalDictationModel, DictationState, DictationAct>(ClinicalDictationModel {})
+    let space = sp.explore(.{ name: "clinical_dictation_fsm" })
+    assert space.is_exhausted()
+    assert space.states_len() > 50u64
+}
+
+test "clinical dictation FSM fail-first mutation gates catch all 5 injected bugs" {
+    let m_dict = verify.spec<ClinicalDictationModel, DictationState, DictationAct>(ClinicalDictationModel { bug_drop_dictation_patient_check: true })
+        .try_explore(.{ name: "clinical_mut_dict_cross_patient" })
+    let m_add = verify.spec<ClinicalDictationModel, DictationState, DictationAct>(ClinicalDictationModel { bug_omit_addendum_screen_patient: true })
+        .try_explore(.{ name: "clinical_mut_addendum_cross_patient" })
+    let m_fin_chart = verify.spec<ClinicalDictationModel, DictationState, DictationAct>(ClinicalDictationModel { bug_allow_overwrite_finalized_chart: true })
+        .try_explore(.{ name: "clinical_mut_overwrite_finalized" })
+    let m_rbac = verify.spec<ClinicalDictationModel, DictationState, DictationAct>(ClinicalDictationModel { bug_skip_view_clinical_notes_check: true })
+        .try_explore(.{ name: "clinical_mut_clinical_rbac" })
+    let m_fin_off = verify.spec<ClinicalDictationModel, DictationState, DictationAct>(ClinicalDictationModel { bug_ignore_finanzas_off_flag: true })
+        .try_explore(.{ name: "clinical_mut_finanzas_off" })
+
+    verify.assert_all_break([
+        verify.breaks("cross_patient_dictation", m_dict.verdict, .{ op: .Some("dictation_patient_bind"), kind: .Some(verify.FailureKind.Custom("cross-patient-dictation-write")) }),
+        verify.breaks("cross_patient_addendum", m_add.verdict, .{ op: .Some("addendum_patient_bind"), kind: .Some(verify.FailureKind.Custom("cross-patient-addendum-write")) }),
+        verify.breaks("overwrite_finalized_chart", m_fin_chart.verdict, .{ op: .Some("nom004_immutability"), kind: .Some(verify.FailureKind.Custom("mutated-finalized-chart-directly")) }),
+        verify.breaks("skip_view_clinical_notes", m_rbac.verdict, .{ op: .Some("clinical_rbac"), kind: .Some(verify.FailureKind.Custom("unauthorized-clinical-notes-read")) }),
+        verify.breaks("ignore_finanzas_off", m_fin_off.verdict, .{ op: .Some("finanzas_gate"), kind: .Some(verify.FailureKind.Custom("unauthorized-finanzas-read")) }),
+    ])
+}

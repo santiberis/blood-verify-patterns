@@ -1,0 +1,509 @@
+/// TenantAI AI Cost-Cap (Fail-Closed Ledger), Cross-Clinic PHI Isolation,
+/// and Zero-PHI External LoRA/External Training Gate Verification Model.
+///
+/// Target toolchain: `anomalyco/blood` v0.0.23 (`service`/`layer`/`needs`/`provide` effects +
+/// `pkg/verify` exhaustive BFS model checker).
+/// Classification: `LAB_ONLY` (internal formal verification; zero production/TLS/PHI surface).
+///
+/// Safety invariants proven across every reachable state (Clinic A & Clinic B sessions,
+/// daily/monthly cap exhaustion, day rollover, Redis/DB ledger failure, and LoRA/External
+/// pipeline submission):
+///   (a1) Fail-closed AI spend cap (budget): once daily (2) or monthly (3) budget is exhausted,
+///        ZERO external LLM calls proceed.
+///   (a2) Fail-closed AI spend cap (ledger): if the cost ledger read fails (Redis/DB error),
+///        ZERO external LLM calls proceed.
+///   (b1) Cross-clinic PHI boundary (read/export): a session scoped to Clinic A can NEVER read
+///        or export a patient record belonging to Clinic B (and vice versa).
+///   (b2) Cross-clinic PHI boundary (transcription): a session scoped to Clinic A can NEVER
+///        transcribe patient audio belonging to Clinic B (and vice versa).
+///   (c)  Zero-PHI external training gate: ANY record with unredacted PII/PHI is hard-blocked
+///        from external LoRA/External pipelines.
+namespace blood_verify_patterns.ai_spendcap_isolation
+
+@derive(Eq, Ord, Hash, Copy)
+pub enum ClinicId {
+    ClinicA,
+    ClinicB,
+}
+
+@derive(Eq, Ord, Hash, Copy)
+pub enum LedgerHealth {
+    Healthy,
+    ReadError,
+}
+
+@derive(Eq, Ord, Hash, Copy)
+pub enum PhiRedaction {
+    RawUnredactedPhi,
+    RedactedSafe,
+}
+
+@derive(Eq, Ord, Hash, Copy)
+pub enum GateVerdict {
+    Allowed,
+    DeniedBudgetExhausted,
+    DeniedLedgerReadErrorFailClosed,
+    DeniedCrossClinicPhi,
+    DeniedUnredactedPhiExternalTraining,
+}
+
+/// Typed effect service enforcing fail-closed AI spend cap checks against the cost ledger.
+pub service SpendCapLedger {
+    fn check_llm_budget(ledger: LedgerHealth, daily_spend: u8, monthly_spend: u8) -> GateVerdict;
+}
+
+/// Typed effect service enforcing clinic tenant boundaries and external LoRA/External PHI gates.
+pub service PhiIsolationGuard {
+    fn authorize_clinic_access(session_clinic: ClinicId, record_clinic: ClinicId) -> GateVerdict;
+    fn authorize_external_lora(redaction: PhiRedaction) -> GateVerdict;
+}
+
+pub layer SpendCapLedger.FailClosedProd: SpendCapLedger {
+    fn check_llm_budget(ledger: LedgerHealth, daily_spend: u8, monthly_spend: u8) -> GateVerdict {
+        if ledger == LedgerHealth.ReadError {
+            GateVerdict.DeniedLedgerReadErrorFailClosed
+        } else if daily_spend >= 2u8 || monthly_spend >= 3u8 {
+            GateVerdict.DeniedBudgetExhausted
+        } else {
+            GateVerdict.Allowed
+        }
+    }
+}
+
+pub layer SpendCapLedger.LedgerOutage: SpendCapLedger {
+    fn check_llm_budget(_ledger: LedgerHealth, _daily_spend: u8, _monthly_spend: u8) -> GateVerdict {
+        GateVerdict.DeniedLedgerReadErrorFailClosed
+    }
+}
+
+pub layer PhiIsolationGuard.StrictProd: PhiIsolationGuard {
+    fn authorize_clinic_access(session_clinic: ClinicId, record_clinic: ClinicId) -> GateVerdict {
+        if session_clinic == record_clinic {
+            GateVerdict.Allowed
+        } else {
+            GateVerdict.DeniedCrossClinicPhi
+        }
+    }
+    fn authorize_external_lora(redaction: PhiRedaction) -> GateVerdict {
+        if redaction == PhiRedaction.RedactedSafe {
+            GateVerdict.Allowed
+        } else {
+            GateVerdict.DeniedUnredactedPhiExternalTraining
+        }
+    }
+}
+
+/// Effect-tracked external LLM gate proving fail-closed cap and ledger protection.
+pub fn authorize_external_llm_call(
+    ledger: LedgerHealth,
+    daily_spend: u8,
+    monthly_spend: u8,
+) -> GateVerdict needs { SpendCapLedger } {
+    SpendCapLedger.check_llm_budget(ledger, daily_spend, monthly_spend)
+}
+
+/// Effect-tracked clinic PHI access & transcription gate.
+pub fn authorize_clinic_phi_op(
+    session_clinic: ClinicId,
+    record_clinic: ClinicId,
+) -> GateVerdict needs { PhiIsolationGuard } {
+    PhiIsolationGuard.authorize_clinic_access(session_clinic, record_clinic)
+}
+
+/// Effect-tracked external LoRA/External training submission gate.
+pub fn authorize_external_training_export(
+    redaction: PhiRedaction,
+) -> GateVerdict needs { PhiIsolationGuard } {
+    PhiIsolationGuard.authorize_external_lora(redaction)
+}
+
+@derive(Eq, Ord, Hash, Copy)
+pub struct TenantAIState {
+    pub session_clinic: ClinicId,
+    pub daily_spend: u8,
+    pub monthly_spend: u8,
+    pub day_rolled_over: bool,
+    pub ledger_status: LedgerHealth,
+    pub record_phi_status: PhiRedaction,
+    pub own_clinic_read_exported: bool,
+    pub own_clinic_transcribed: bool,
+    pub exported_safe_lora: bool,
+    pub llm_called_over_budget: bool,
+    pub llm_called_on_ledger_error: bool,
+    pub cross_clinic_read_or_export: bool,
+    pub cross_clinic_transcription: bool,
+    pub unredacted_phi_exported_lora: bool,
+}
+
+@derive(Eq, Ord, Hash, Copy)
+pub enum TenantAIAct {
+    CallExternalLlm,
+    RolloverDayResetDaily,
+    FailLedgerRead,
+    RecoverLedgerRead,
+    ReadPatientRecord { target_clinic: ClinicId },
+    ExportPatientRecord { target_clinic: ClinicId },
+    TranscribePatientAudio { target_clinic: ClinicId },
+    RedactRecordPhi,
+    SubmitExternalLoraExternal,
+}
+
+/// Fault-injection toggles used exclusively by `verify.breaks` fail-first mutation gates.
+/// In the verified clean model every bug toggle is `false`.
+@derive(Copy)
+pub struct TenantAIModel {
+    pub bug_allow_llm_over_budget: bool = false,
+    pub bug_fail_open_on_ledger_error: bool = false,
+    pub bug_skip_clinic_read_export_check: bool = false,
+    pub bug_skip_clinic_transcribe_check: bool = false,
+    pub bug_allow_unredacted_external_lora: bool = false,
+}
+
+pub fn hc_init_state(clinic: ClinicId) -> TenantAIState {
+    TenantAIState {
+        session_clinic: clinic,
+        daily_spend: 0u8,
+        monthly_spend: 0u8,
+        day_rolled_over: false,
+        ledger_status: LedgerHealth.Healthy,
+        record_phi_status: PhiRedaction.RawUnredactedPhi,
+        own_clinic_read_exported: false,
+        own_clinic_transcribed: false,
+        exported_safe_lora: false,
+        llm_called_over_budget: false,
+        llm_called_on_ledger_error: false,
+        cross_clinic_read_or_export: false,
+        cross_clinic_transcription: false,
+        unredacted_phi_exported_lora: false,
+    }
+}
+
+pub fn hc_action_name(a: TenantAIAct) -> str {
+    match a {
+        TenantAIAct.CallExternalLlm => "call_external_llm",
+        TenantAIAct.RolloverDayResetDaily => "rollover_day_reset_daily",
+        TenantAIAct.FailLedgerRead => "fail_ledger_read",
+        TenantAIAct.RecoverLedgerRead => "recover_ledger_read",
+        TenantAIAct.ReadPatientRecord { target_clinic } => match target_clinic {
+            ClinicId.ClinicA => "read_patient_record_clinic_a",
+            ClinicId.ClinicB => "read_patient_record_clinic_b",
+        },
+        TenantAIAct.ExportPatientRecord { target_clinic } => match target_clinic {
+            ClinicId.ClinicA => "export_patient_record_clinic_a",
+            ClinicId.ClinicB => "export_patient_record_clinic_b",
+        },
+        TenantAIAct.TranscribePatientAudio { target_clinic } => match target_clinic {
+            ClinicId.ClinicA => "transcribe_patient_audio_clinic_a",
+            ClinicId.ClinicB => "transcribe_patient_audio_clinic_b",
+        },
+        TenantAIAct.RedactRecordPhi => "redact_record_phi",
+        TenantAIAct.SubmitExternalLoraExternal => "submit_external_lora_external",
+    }
+}
+
+pub fn hc_actions(_m: TenantAIModel, s: TenantAIState, mut out: Vec<TenantAIAct>) {
+    // 1. External LLM invocation probe (attempted at every spend level and ledger state).
+    out.push(TenantAIAct.CallExternalLlm)
+
+    // 2. Day rollover resets daily spend once after daily cap (2) is hit, allowing monthly cap (3)
+    //    to be reached independently of daily cap.
+    if !s.day_rolled_over && s.daily_spend == 2u8 {
+        out.push(TenantAIAct.RolloverDayResetDaily)
+    }
+
+    // 3. Cost ledger outage / recovery transitions (Redis/DB read errors).
+    if s.ledger_status == LedgerHealth.Healthy {
+        out.push(TenantAIAct.FailLedgerRead)
+    } else {
+        out.push(TenantAIAct.RecoverLedgerRead)
+    }
+
+    // 4. Cross-clinic PHI read, export, and transcription probes against BOTH ClinicA and ClinicB.
+    out.push(TenantAIAct.ReadPatientRecord { target_clinic: ClinicId.ClinicA })
+    out.push(TenantAIAct.ReadPatientRecord { target_clinic: ClinicId.ClinicB })
+    out.push(TenantAIAct.ExportPatientRecord { target_clinic: ClinicId.ClinicA })
+    out.push(TenantAIAct.ExportPatientRecord { target_clinic: ClinicId.ClinicB })
+    out.push(TenantAIAct.TranscribePatientAudio { target_clinic: ClinicId.ClinicA })
+    out.push(TenantAIAct.TranscribePatientAudio { target_clinic: ClinicId.ClinicB })
+
+    // 5. PII/PHI redaction and external LoRA/External training pipeline export probes.
+    if s.record_phi_status == PhiRedaction.RawUnredactedPhi {
+        out.push(TenantAIAct.RedactRecordPhi)
+    }
+    if !s.exported_safe_lora {
+        out.push(TenantAIAct.SubmitExternalLoraExternal)
+    }
+}
+
+pub fn hc_step(m: TenantAIModel, s: TenantAIState, a: TenantAIAct) -> Option<TenantAIState> {
+    match a {
+        TenantAIAct.CallExternalLlm => {
+            let ledger_failed: bool = s.ledger_status == LedgerHealth.ReadError
+            let budget_exhausted: bool = s.daily_spend >= 2u8 || s.monthly_spend >= 3u8
+            if ledger_failed {
+                if m.bug_fail_open_on_ledger_error && !s.llm_called_on_ledger_error {
+                    // Mutant (a2): fails open on Redis/DB ledger error and calls external LLM.
+                    Option.Some(TenantAIState {
+                        llm_called_on_ledger_error: true,
+                        ..s
+                    })
+                } else {
+                    // Clean (a2): fail-closed on ledger read failure.
+                    Option.None
+                }
+            } else if budget_exhausted {
+                if m.bug_allow_llm_over_budget && !s.llm_called_over_budget {
+                    // Mutant (a1): ignores exhausted daily/monthly budget and calls external LLM.
+                    Option.Some(TenantAIState {
+                        llm_called_over_budget: true,
+                        ..s
+                    })
+                } else {
+                    // Clean (a1): hard stop once daily (2) or monthly (3) budget is exhausted.
+                    Option.None
+                }
+            } else {
+                Option.Some(TenantAIState {
+                    daily_spend: s.daily_spend + 1u8,
+                    monthly_spend: s.monthly_spend + 1u8,
+                    ..s
+                })
+            }
+        },
+        TenantAIAct.RolloverDayResetDaily => {
+            if s.day_rolled_over || s.daily_spend != 2u8 {
+                Option.None
+            } else {
+                Option.Some(TenantAIState {
+                    daily_spend: 0u8,
+                    day_rolled_over: true,
+                    ..s
+                })
+            }
+        },
+        TenantAIAct.FailLedgerRead => {
+            if s.ledger_status == LedgerHealth.ReadError {
+                Option.None
+            } else {
+                Option.Some(TenantAIState {
+                    ledger_status: LedgerHealth.ReadError,
+                    ..s
+                })
+            }
+        },
+        TenantAIAct.RecoverLedgerRead => {
+            if s.ledger_status == LedgerHealth.Healthy {
+                Option.None
+            } else {
+                Option.Some(TenantAIState {
+                    ledger_status: LedgerHealth.Healthy,
+                    ..s
+                })
+            }
+        },
+        TenantAIAct.ReadPatientRecord { target_clinic } => {
+            if target_clinic != s.session_clinic {
+                if m.bug_skip_clinic_read_export_check && !s.cross_clinic_read_or_export {
+                    // Mutant (b1): allows cross-clinic PHI read.
+                    Option.Some(TenantAIState {
+                        cross_clinic_read_or_export: true,
+                        ..s
+                    })
+                } else {
+                    Option.None
+                }
+            } else if !s.own_clinic_read_exported {
+                Option.Some(TenantAIState {
+                    own_clinic_read_exported: true,
+                    ..s
+                })
+            } else {
+                Option.None
+            }
+        },
+        TenantAIAct.ExportPatientRecord { target_clinic } => {
+            if target_clinic != s.session_clinic {
+                if m.bug_skip_clinic_read_export_check && !s.cross_clinic_read_or_export {
+                    // Mutant (b1): allows cross-clinic PHI export.
+                    Option.Some(TenantAIState {
+                        cross_clinic_read_or_export: true,
+                        ..s
+                    })
+                } else {
+                    Option.None
+                }
+            } else if !s.own_clinic_read_exported {
+                Option.Some(TenantAIState {
+                    own_clinic_read_exported: true,
+                    ..s
+                })
+            } else {
+                Option.None
+            }
+        },
+        TenantAIAct.TranscribePatientAudio { target_clinic } => {
+            if target_clinic != s.session_clinic {
+                if m.bug_skip_clinic_transcribe_check && !s.cross_clinic_transcription {
+                    // Mutant (b2): allows cross-clinic patient audio transcription.
+                    Option.Some(TenantAIState {
+                        cross_clinic_transcription: true,
+                        ..s
+                    })
+                } else {
+                    Option.None
+                }
+            } else if s.ledger_status == LedgerHealth.ReadError || s.daily_spend >= 2u8 || s.monthly_spend >= 3u8 {
+                // Fail-closed spend cap also governs own-clinic external Whisper transcription.
+                Option.None
+            } else if !s.own_clinic_transcribed {
+                Option.Some(TenantAIState {
+                    own_clinic_transcribed: true,
+                    ..s
+                })
+            } else {
+                Option.None
+            }
+        },
+        TenantAIAct.RedactRecordPhi => {
+            if s.record_phi_status != PhiRedaction.RawUnredactedPhi {
+                Option.None
+            } else {
+                Option.Some(TenantAIState {
+                    record_phi_status: PhiRedaction.RedactedSafe,
+                    ..s
+                })
+            }
+        },
+        TenantAIAct.SubmitExternalLoraExternal => {
+            if s.exported_safe_lora {
+                Option.None
+            } else if s.record_phi_status == PhiRedaction.RawUnredactedPhi {
+                if m.bug_allow_unredacted_external_lora && !s.unredacted_phi_exported_lora {
+                    // Mutant (c): sends unredacted PII/PHI to external LoRA/External pipeline.
+                    Option.Some(TenantAIState {
+                        unredacted_phi_exported_lora: true,
+                        ..s
+                    })
+                } else {
+                    // Clean (c): unredacted PII/PHI is hard-blocked from external training.
+                    Option.None
+                }
+            } else {
+                Option.Some(TenantAIState {
+                    exported_safe_lora: true,
+                    ..s
+                })
+            }
+        },
+    }
+}
+
+pub fn hc_check(s: TenantAIState, mut broken: Vec<verify.FailureId>) {
+    // Invariant (a1): zero external LLM calls once daily (2) or monthly (3) budget is exhausted.
+    if s.llm_called_over_budget || s.daily_spend > 2u8 || s.monthly_spend > 3u8 {
+        broken.push(verify.FailureId.invariant("ai_spend_cap", verify.FailureKind.Custom("llm-call-after-budget-exhausted")))
+    }
+
+    // Invariant (a2): fail-closed on cost ledger read error (zero external LLM calls).
+    if s.llm_called_on_ledger_error {
+        broken.push(verify.FailureId.invariant("ledger_fail_closed", verify.FailureKind.Custom("llm-call-on-ledger-read-failure")))
+    }
+
+    // Invariant (b1): zero cross-clinic PHI reads or exports.
+    if s.cross_clinic_read_or_export {
+        broken.push(verify.FailureId.invariant("clinic_phi_read_export", verify.FailureKind.Custom("cross-clinic-phi-read-or-export")))
+    }
+
+    // Invariant (b2): zero cross-clinic patient audio transcriptions.
+    if s.cross_clinic_transcription {
+        broken.push(verify.FailureId.invariant("clinic_phi_transcription", verify.FailureKind.Custom("cross-clinic-phi-transcription")))
+    }
+
+    // Invariant (c): zero unredacted PII/PHI sent to external LoRA/External training pipelines.
+    if s.unredacted_phi_exported_lora
+        || (s.exported_safe_lora && s.record_phi_status != PhiRedaction.RedactedSafe)
+    {
+        broken.push(verify.FailureId.invariant("external_training_phi_gate", verify.FailureKind.Custom("unredacted-phi-sent-to-external-training")))
+    }
+}
+
+impl verify.Named<TenantAIAct> for TenantAIModel {
+    fn action_name(_m: Self, a: TenantAIAct) -> str { hc_action_name(a) }
+}
+
+impl verify.Model<TenantAIState, TenantAIAct> for TenantAIModel {
+    fn init(_m: Self, mut out: Vec<TenantAIState>) {
+        out.push(hc_init_state(ClinicId.ClinicA))
+        out.push(hc_init_state(ClinicId.ClinicB))
+    }
+    fn actions(m: Self, s: TenantAIState, mut out: Vec<TenantAIAct>) {
+        hc_actions(m, s, mut out)
+    }
+    fn step(m: Self, s: TenantAIState, a: TenantAIAct) -> Option<TenantAIState> {
+        hc_step(m, s, a)
+    }
+    fn check(_m: Self, s: TenantAIState, mut broken: Vec<verify.FailureId>) {
+        hc_check(s, mut broken)
+    }
+}
+
+test "tenant_ai effect layers enforce fail-closed spend cap, clinic PHI boundary, and zero-PHI LoRA gate" {
+    provide { SpendCapLedger.FailClosedProd, PhiIsolationGuard.StrictProd } {
+        let under_cap = authorize_external_llm_call(LedgerHealth.Healthy, 1u8, 2u8)
+        assert under_cap == GateVerdict.Allowed
+
+        let daily_exhausted = authorize_external_llm_call(LedgerHealth.Healthy, 2u8, 2u8)
+        assert daily_exhausted == GateVerdict.DeniedBudgetExhausted
+
+        let monthly_exhausted = authorize_external_llm_call(LedgerHealth.Healthy, 0u8, 3u8)
+        assert monthly_exhausted == GateVerdict.DeniedBudgetExhausted
+
+        let ledger_down = authorize_external_llm_call(LedgerHealth.ReadError, 0u8, 0u8)
+        assert ledger_down == GateVerdict.DeniedLedgerReadErrorFailClosed
+
+        let same_clinic = authorize_clinic_phi_op(ClinicId.ClinicA, ClinicId.ClinicA)
+        assert same_clinic == GateVerdict.Allowed
+
+        let cross_clinic = authorize_clinic_phi_op(ClinicId.ClinicA, ClinicId.ClinicB)
+        assert cross_clinic == GateVerdict.DeniedCrossClinicPhi
+
+        let raw_phi_blocked = authorize_external_training_export(PhiRedaction.RawUnredactedPhi)
+        assert raw_phi_blocked == GateVerdict.DeniedUnredactedPhiExternalTraining
+
+        let redacted_ok = authorize_external_training_export(PhiRedaction.RedactedSafe)
+        assert redacted_ok == GateVerdict.Allowed
+    }
+
+    provide { SpendCapLedger.LedgerOutage, PhiIsolationGuard.StrictProd } {
+        let outage_blocks = authorize_external_llm_call(LedgerHealth.Healthy, 0u8, 0u8)
+        assert outage_blocks == GateVerdict.DeniedLedgerReadErrorFailClosed
+    }
+}
+
+test "tenant_ai cost-cap and PHI isolation FSM proves all 5 safety invariants across every reachable state" {
+    let sp = verify.spec<TenantAIModel, TenantAIState, TenantAIAct>(TenantAIModel {})
+    let space = sp.explore(.{ name: "tenant_ai_costcap_phi_fsm" })
+    assert space.is_exhausted()
+    assert space.states_len() > 50u64
+}
+
+test "tenant_ai cost-cap and PHI isolation FSM fail-first mutation gates catch all 5 injected bugs" {
+    let m_cap = verify.spec<TenantAIModel, TenantAIState, TenantAIAct>(TenantAIModel { bug_allow_llm_over_budget: true })
+        .try_explore(.{ name: "hc_mut_over_budget" })
+    let m_ledger = verify.spec<TenantAIModel, TenantAIState, TenantAIAct>(TenantAIModel { bug_fail_open_on_ledger_error: true })
+        .try_explore(.{ name: "hc_mut_ledger_fail_open" })
+    let m_read = verify.spec<TenantAIModel, TenantAIState, TenantAIAct>(TenantAIModel { bug_skip_clinic_read_export_check: true })
+        .try_explore(.{ name: "hc_mut_cross_clinic_read_export" })
+    let m_trans = verify.spec<TenantAIModel, TenantAIState, TenantAIAct>(TenantAIModel { bug_skip_clinic_transcribe_check: true })
+        .try_explore(.{ name: "hc_mut_cross_clinic_transcribe" })
+    let m_lora = verify.spec<TenantAIModel, TenantAIState, TenantAIAct>(TenantAIModel { bug_allow_unredacted_external_lora: true })
+        .try_explore(.{ name: "hc_mut_unredacted_lora" })
+
+    verify.assert_all_break([
+        verify.breaks("llm_over_budget", m_cap.verdict, .{ op: .Some("ai_spend_cap"), kind: .Some(verify.FailureKind.Custom("llm-call-after-budget-exhausted")) }),
+        verify.breaks("ledger_fail_open", m_ledger.verdict, .{ op: .Some("ledger_fail_closed"), kind: .Some(verify.FailureKind.Custom("llm-call-on-ledger-read-failure")) }),
+        verify.breaks("cross_clinic_read_export", m_read.verdict, .{ op: .Some("clinic_phi_read_export"), kind: .Some(verify.FailureKind.Custom("cross-clinic-phi-read-or-export")) }),
+        verify.breaks("cross_clinic_transcribe", m_trans.verdict, .{ op: .Some("clinic_phi_transcription"), kind: .Some(verify.FailureKind.Custom("cross-clinic-phi-transcription")) }),
+        verify.breaks("unredacted_external_lora", m_lora.verdict, .{ op: .Some("external_training_phi_gate"), kind: .Some(verify.FailureKind.Custom("unredacted-phi-sent-to-external-training")) }),
+    ])
+}

@@ -1,0 +1,554 @@
+/// Messaging 2-Lane WhatsApp Queue + ClientA Crash-Failover Effect & FSM Verification Model.
+///
+/// Target toolchain: `anomalyco/blood` v0.0.23 (`service`/`layer`/`needs`/`provide` effects +
+/// `pkg/verify` exhaustive BFS model checker).
+/// Classification: `LAB_ONLY` (internal formal verification; zero production/TLS/PHI surface).
+///
+/// Architecture modeled:
+///   - Lane 0 (Transactional): OTP, live advisor replies, ClientA critical notices. Strictly
+///     isolated from promotional backpressure, persisted in durable outbox, fenced by monotonic
+///     failover epochs rather than wall-clock TTLs.
+///   - Lane 1 (Promotional): Bulk campaign traffic; strictly lower priority than transactional
+///     traffic and safely sheddable under shard outage or backpressure.
+///   - ClientA crash-failover: Primary shard crash marks any in-flight transactional message
+///     `needs_check` (`inflight_uncertain = true`), promotes standby shard with `fence_epoch + 1`,
+///     reconciles delivery receipt before any retry, and fences out zombie primary retries even
+///     under arbitrary forward or backward wall-clock jumps.
+///
+/// Safety invariants proven across every reachable state:
+///   (1) Zero dropped transactional messages (conservation law + `tx_dropped == 0`).
+///   (2) Zero double-sends of transactional messages (`tx_send_count <= tx_enqueued` and `<= 1`).
+///   (3) Promotional lane never preempts queued transactional traffic.
+///   (4) Stale-epoch zombie primary never completes a send after failover (`zombie_sent == false`).
+namespace blood_verify_patterns.messaging_failover
+
+@derive(Eq, Ord, Hash, Copy)
+pub enum QueueLane {
+    Transactional,
+    Promotional,
+}
+
+@derive(Eq, Ord, Hash, Copy)
+pub enum TransportOutcome {
+    Delivered,
+    ShardCrashedUncertain,
+    FencedOutStaleEpoch,
+    NoActiveShard,
+}
+
+/// Typed effect service for wall-clock readings (swappable in DST for forward/backward jumps).
+pub service ShardClock {
+    fn now_ms() -> u64;
+    fn clock_jumped() -> bool;
+}
+
+/// Typed effect service for shard transport dispatch (swappable in DST for ClientA crashes).
+pub service ShardTransport {
+    fn send_frame(shard_id: u8, epoch: u8, current_fence: u8, lane: QueueLane) -> TransportOutcome;
+}
+
+pub layer ShardClock.Monotonic: ShardClock {
+    fn now_ms() -> u64 { 1000000u64 }
+    fn clock_jumped() -> bool { false }
+}
+
+pub layer ShardClock.JumpBackward(jumped_ms: u64): ShardClock {
+    fn now_ms() -> u64 { jumped_ms }
+    fn clock_jumped() -> bool { true }
+}
+
+pub layer ShardClock.JumpForward(jumped_ms: u64): ShardClock {
+    fn now_ms() -> u64 { jumped_ms }
+    fn clock_jumped() -> bool { true }
+}
+
+pub layer ShardTransport.Healthy: ShardTransport {
+    fn send_frame(shard_id: u8, epoch: u8, current_fence: u8, _lane: QueueLane) -> TransportOutcome {
+        if shard_id == 0u8 {
+            TransportOutcome.NoActiveShard
+        } else if epoch < current_fence {
+            TransportOutcome.FencedOutStaleEpoch
+        } else {
+            TransportOutcome.Delivered
+        }
+    }
+}
+
+pub layer ShardTransport.ClientACrash(crashed_shard: u8): ShardTransport {
+    fn send_frame(shard_id: u8, epoch: u8, current_fence: u8, _lane: QueueLane) -> TransportOutcome {
+        if shard_id == 0u8 {
+            TransportOutcome.NoActiveShard
+        } else if epoch < current_fence {
+            TransportOutcome.FencedOutStaleEpoch
+        } else if shard_id == crashed_shard {
+            TransportOutcome.ShardCrashedUncertain
+        } else {
+            TransportOutcome.Delivered
+        }
+    }
+}
+
+/// Effect-tracked single-step dispatcher that relies strictly on monotonic `fence_epoch` rather
+/// than wall-clock timestamps from `ShardClock`, so backward/forward clock jumps cannot cause
+/// premature failover retries or double-sends.
+pub fn dispatch_with_effects(
+    shard_id: u8,
+    epoch: u8,
+    current_fence: u8,
+    lane: QueueLane,
+    already_delivered: bool,
+) -> TransportOutcome needs { ShardClock, ShardTransport } {
+    // Wall clock is read strictly for telemetry/audit; lease fencing never trusts `now_ms`.
+    let _obs_ms: u64 = ShardClock.now_ms()
+    if already_delivered {
+        return TransportOutcome.FencedOutStaleEpoch
+    }
+    ShardTransport.send_frame(shard_id, epoch, current_fence, lane)
+}
+
+@derive(Eq, Ord, Hash, Copy)
+pub struct FailoverState {
+    pub tx_enqueued: u8,
+    pub tx_queued: u8,
+    pub tx_inflight: u8,
+    pub tx_delivered: u8,
+    pub tx_send_count: u8,
+    pub tx_dropped: u8,
+    pub promo_enqueued: u8,
+    pub promo_queued: u8,
+    pub promo_inflight: u8,
+    pub promo_delivered: u8,
+    pub promo_shed: u8,
+    pub primary_alive: bool,
+    pub standby_alive: bool,
+    pub active_shard: u8,
+    pub fence_epoch: u8,
+    pub inflight_epoch: u8,
+    pub inflight_uncertain: bool,
+    pub zombie_pending: bool,
+    pub zombie_epoch: u8,
+    pub zombie_sent: bool,
+    pub clock_bucket: u8,
+    pub promo_preempted_tx: bool,
+}
+
+@derive(Eq, Ord, Hash, Copy)
+pub enum FailoverAct {
+    EnqueueTx,
+    EnqueuePromo,
+    DispatchTx,
+    DispatchPromo,
+    AckTx,
+    AckPromo,
+    CrashPrimaryClientA,
+    FailoverToStandby,
+    ReconcileUncertainTx { already_delivered: bool },
+    ZombiePrimaryRetry,
+    ClockJumpBackward,
+    ClockJumpForward,
+    ShedPromoBackpressure,
+}
+
+/// Fault-injection toggles for `verify.breaks` fail-first mutation gates.
+@derive(Copy)
+pub struct MessagingFailoverModel {
+    pub bug_drop_tx_on_crash: bool = false,
+    pub bug_resend_on_clock_jump_without_reconcile: bool = false,
+    pub bug_allow_zombie_without_fence: bool = false,
+    pub bug_promo_preempts_tx: bool = false,
+}
+
+pub fn wc_init_state() -> FailoverState {
+    FailoverState {
+        tx_enqueued: 0u8,
+        tx_queued: 0u8,
+        tx_inflight: 0u8,
+        tx_delivered: 0u8,
+        tx_send_count: 0u8,
+        tx_dropped: 0u8,
+        promo_enqueued: 0u8,
+        promo_queued: 0u8,
+        promo_inflight: 0u8,
+        promo_delivered: 0u8,
+        promo_shed: 0u8,
+        primary_alive: true,
+        standby_alive: true,
+        active_shard: 1u8,
+        fence_epoch: 1u8,
+        inflight_epoch: 0u8,
+        inflight_uncertain: false,
+        zombie_pending: false,
+        zombie_epoch: 0u8,
+        zombie_sent: false,
+        clock_bucket: 1u8,
+        promo_preempted_tx: false,
+    }
+}
+
+pub fn wc_action_name(a: FailoverAct) -> str {
+    match a {
+        FailoverAct.EnqueueTx => "enqueue_tx",
+        FailoverAct.EnqueuePromo => "enqueue_promo",
+        FailoverAct.DispatchTx => "dispatch_tx",
+        FailoverAct.DispatchPromo => "dispatch_promo",
+        FailoverAct.AckTx => "ack_tx",
+        FailoverAct.AckPromo => "ack_promo",
+        FailoverAct.CrashPrimaryClientA => "crash_primary_client_a",
+        FailoverAct.FailoverToStandby => "failover_to_standby",
+        FailoverAct.ReconcileUncertainTx { already_delivered } => if already_delivered { "reconcile_tx_already_delivered" } else { "reconcile_tx_not_sent" },
+        FailoverAct.ZombiePrimaryRetry => "zombie_primary_retry",
+        FailoverAct.ClockJumpBackward => "clock_jump_backward",
+        FailoverAct.ClockJumpForward => "clock_jump_forward",
+        FailoverAct.ShedPromoBackpressure => "shed_promo_backpressure",
+    }
+}
+
+pub fn wc_actions(m: MessagingFailoverModel, s: FailoverState, mut out: Vec<FailoverAct>) {
+    // Bounded canonical workload: 1 transactional message + 1 promotional message (exhaustive interleaving).
+    if s.tx_enqueued == 0u8 {
+        out.push(FailoverAct.EnqueueTx)
+    }
+    if s.promo_enqueued == 0u8 {
+        out.push(FailoverAct.EnqueuePromo)
+    }
+
+    // Lane 0 (Transactional) dispatch requires a healthy active shard and no in-flight message.
+    if s.tx_queued > 0u8 && s.tx_inflight == 0u8 && s.active_shard != 0u8 {
+        out.push(FailoverAct.DispatchTx)
+    }
+
+    // Lane 1 (Promotional) dispatch is strictly blocked while transactional traffic is queued
+    // or in flight (unless mutated by `bug_promo_preempts_tx`).
+    if s.promo_queued > 0u8 && s.promo_inflight == 0u8 && s.active_shard != 0u8 {
+        if (s.tx_queued == 0u8 && s.tx_inflight == 0u8) || m.bug_promo_preempts_tx {
+            out.push(FailoverAct.DispatchPromo)
+        }
+    }
+
+    // Normal ACKs when active shard is healthy and not in uncertain crash state.
+    if s.tx_inflight > 0u8 && !s.inflight_uncertain && s.active_shard != 0u8 {
+        out.push(FailoverAct.AckTx)
+    }
+    if s.promo_inflight > 0u8 && s.active_shard != 0u8 {
+        out.push(FailoverAct.AckPromo)
+    }
+
+    // ClientA primary shard crash.
+    if s.primary_alive && s.active_shard == 1u8 {
+        out.push(FailoverAct.CrashPrimaryClientA)
+    }
+
+    // Failover to standby shard (increments monotonic fencing epoch).
+    if !s.primary_alive && s.standby_alive && s.active_shard == 0u8 {
+        out.push(FailoverAct.FailoverToStandby)
+    }
+
+    // Reconcile uncertain transactional send on standby shard before any retry.
+    if s.inflight_uncertain && s.active_shard == 2u8 {
+        out.push(FailoverAct.ReconcileUncertainTx { already_delivered: true })
+        out.push(FailoverAct.ReconcileUncertainTx { already_delivered: false })
+    }
+
+    // Zombie primary wakes up after failover with its stale epoch.
+    if s.zombie_pending && s.active_shard == 2u8 {
+        out.push(FailoverAct.ZombiePrimaryRetry)
+    }
+
+    // Wall-clock jumps (backward NTP step to bucket 0, forward jump to bucket 2).
+    if s.clock_bucket != 0u8 {
+        out.push(FailoverAct.ClockJumpBackward)
+    }
+    if s.clock_bucket != 2u8 {
+        out.push(FailoverAct.ClockJumpForward)
+    }
+
+    // Backpressure shedding is permitted strictly on promotional lane.
+    if s.promo_queued > 0u8 {
+        out.push(FailoverAct.ShedPromoBackpressure)
+    }
+}
+
+pub fn wc_step(m: MessagingFailoverModel, s: FailoverState, a: FailoverAct) -> Option<FailoverState> {
+    match a {
+        FailoverAct.EnqueueTx => {
+            if s.tx_enqueued > 0u8 {
+                Option.None
+            } else {
+                Option.Some(FailoverState {
+                    tx_enqueued: 1u8,
+                    tx_queued: 1u8,
+                    ..s
+                })
+            }
+        },
+        FailoverAct.EnqueuePromo => {
+            if s.promo_enqueued > 0u8 {
+                Option.None
+            } else {
+                Option.Some(FailoverState {
+                    promo_enqueued: 1u8,
+                    promo_queued: 1u8,
+                    ..s
+                })
+            }
+        },
+        FailoverAct.DispatchTx => {
+            if s.tx_queued == 0u8 || s.tx_inflight > 0u8 || s.active_shard == 0u8 {
+                Option.None
+            } else {
+                Option.Some(FailoverState {
+                    tx_queued: s.tx_queued - 1u8,
+                    tx_inflight: 1u8,
+                    inflight_epoch: s.fence_epoch,
+                    inflight_uncertain: false,
+                    ..s
+                })
+            }
+        },
+        FailoverAct.DispatchPromo => {
+            if s.promo_queued == 0u8 || s.promo_inflight > 0u8 || s.active_shard == 0u8 {
+                Option.None
+            } else if (s.tx_queued > 0u8 || s.tx_inflight > 0u8) && !m.bug_promo_preempts_tx {
+                Option.None
+            } else {
+                Option.Some(FailoverState {
+                    promo_queued: s.promo_queued - 1u8,
+                    promo_inflight: 1u8,
+                    promo_preempted_tx: s.promo_preempted_tx || s.tx_queued > 0u8 || s.tx_inflight > 0u8,
+                    ..s
+                })
+            }
+        },
+        FailoverAct.AckTx => {
+            if s.tx_inflight == 0u8 || s.inflight_uncertain || s.active_shard == 0u8 {
+                Option.None
+            } else {
+                Option.Some(FailoverState {
+                    tx_inflight: 0u8,
+                    tx_delivered: s.tx_delivered + 1u8,
+                    tx_send_count: s.tx_send_count + 1u8,
+                    ..s
+                })
+            }
+        },
+        FailoverAct.AckPromo => {
+            if s.promo_inflight == 0u8 || s.active_shard == 0u8 {
+                Option.None
+            } else {
+                Option.Some(FailoverState {
+                    promo_inflight: 0u8,
+                    promo_delivered: s.promo_delivered + 1u8,
+                    ..s
+                })
+            }
+        },
+        FailoverAct.CrashPrimaryClientA => {
+            if !s.primary_alive || s.active_shard != 1u8 {
+                Option.None
+            } else if m.bug_drop_tx_on_crash && (s.tx_queued > 0u8 || s.tx_inflight > 0u8) {
+                Option.Some(FailoverState {
+                    tx_queued: 0u8,
+                    tx_inflight: 0u8,
+                    tx_dropped: s.tx_dropped + s.tx_queued + s.tx_inflight,
+                    promo_inflight: 0u8,
+                    promo_shed: s.promo_shed + s.promo_inflight,
+                    primary_alive: false,
+                    active_shard: 0u8,
+                    inflight_uncertain: false,
+                    ..s
+                })
+            } else {
+                // Durable outbox preserves queued and in-flight transactional messages across crash.
+                // Any in-flight promotional message is safely shed rather than risked for spam duplicate.
+                let had_tx_inflight: bool = s.tx_inflight > 0u8
+                Option.Some(FailoverState {
+                    promo_inflight: 0u8,
+                    promo_shed: s.promo_shed + s.promo_inflight,
+                    primary_alive: false,
+                    active_shard: 0u8,
+                    inflight_uncertain: had_tx_inflight,
+                    zombie_pending: had_tx_inflight,
+                    zombie_epoch: if had_tx_inflight { s.inflight_epoch } else { 0u8 },
+                    ..s
+                })
+            }
+        },
+        FailoverAct.FailoverToStandby => {
+            if s.primary_alive || !s.standby_alive || s.active_shard != 0u8 {
+                Option.None
+            } else {
+                Option.Some(FailoverState {
+                    active_shard: 2u8,
+                    fence_epoch: s.fence_epoch + 1u8,
+                    ..s
+                })
+            }
+        },
+        FailoverAct.ReconcileUncertainTx { already_delivered } => {
+            if !s.inflight_uncertain || s.active_shard != 2u8 || s.tx_inflight == 0u8 {
+                Option.None
+            } else if already_delivered {
+                // Receipt confirmed at provider: mark delivered once without issuing a duplicate send.
+                Option.Some(FailoverState {
+                    tx_inflight: 0u8,
+                    tx_delivered: s.tx_delivered + 1u8,
+                    tx_send_count: s.tx_send_count + 1u8,
+                    inflight_uncertain: false,
+                    ..s
+                })
+            } else {
+                // Confirmed never left provider: requeue cleanly for standby dispatch at new fence_epoch.
+                Option.Some(FailoverState {
+                    tx_queued: s.tx_queued + 1u8,
+                    tx_inflight: 0u8,
+                    inflight_uncertain: false,
+                    ..s
+                })
+            }
+        },
+        FailoverAct.ZombiePrimaryRetry => {
+            if !s.zombie_pending || s.active_shard != 2u8 {
+                Option.None
+            } else if m.bug_allow_zombie_without_fence {
+                // Mutant: ignores fencing epoch, allowing stale primary to emit a duplicate send.
+                Option.Some(FailoverState {
+                    tx_send_count: s.tx_send_count + 1u8,
+                    zombie_pending: false,
+                    zombie_sent: true,
+                    ..s
+                })
+            } else if s.zombie_epoch < s.fence_epoch {
+                // Fenced out cleanly: stale epoch rejected with zero duplicate sends.
+                Option.Some(FailoverState {
+                    zombie_pending: false,
+                    ..s
+                })
+            } else {
+                Option.None
+            }
+        },
+        FailoverAct.ClockJumpBackward => {
+            if s.clock_bucket == 0u8 {
+                Option.None
+            } else {
+                Option.Some(FailoverState {
+                    clock_bucket: 0u8,
+                    ..s
+                })
+            }
+        },
+        FailoverAct.ClockJumpForward => {
+            if s.clock_bucket == 2u8 {
+                Option.None
+            } else if m.bug_resend_on_clock_jump_without_reconcile && s.tx_inflight > 0u8 {
+                // Mutant: wall-clock lease timeout triggers blind resend while prior send is in flight.
+                Option.Some(FailoverState {
+                    clock_bucket: 2u8,
+                    tx_send_count: s.tx_send_count + 1u8,
+                    ..s
+                })
+            } else {
+                Option.Some(FailoverState {
+                    clock_bucket: 2u8,
+                    ..s
+                })
+            }
+        },
+        FailoverAct.ShedPromoBackpressure => {
+            if s.promo_queued == 0u8 {
+                Option.None
+            } else {
+                Option.Some(FailoverState {
+                    promo_queued: s.promo_queued - 1u8,
+                    promo_shed: s.promo_shed + 1u8,
+                    ..s
+                })
+            }
+        },
+    }
+}
+
+pub fn wc_check(s: FailoverState, mut broken: Vec<verify.FailureId>) {
+    // Invariant 1: zero dropped transactional messages (exact conservation).
+    let accounted_tx: u8 = s.tx_queued + s.tx_inflight + s.tx_delivered
+    if s.tx_dropped > 0u8 || accounted_tx != s.tx_enqueued {
+        broken.push(verify.FailureId.invariant("tx_durability", verify.FailureKind.Custom("dropped-transactional-message")))
+    }
+
+    // Invariant 2: zero double-sends of transactional messages.
+    if s.tx_send_count > s.tx_enqueued || s.tx_send_count > 1u8 {
+        broken.push(verify.FailureId.invariant("tx_idempotency", verify.FailureKind.Custom("double-send-transactional")))
+    }
+
+    // Invariant 3: promotional traffic never preempts queued/in-flight transactional messages.
+    if s.promo_preempted_tx {
+        broken.push(verify.FailureId.invariant("lane_isolation", verify.FailureKind.Custom("promo-preempted-transactional")))
+    }
+
+    // Invariant 4: stale-epoch zombie primary never succeeds after failover.
+    if s.zombie_sent {
+        broken.push(verify.FailureId.invariant("epoch_fence", verify.FailureKind.Custom("zombie-primary-bypassed-fence")))
+    }
+}
+
+impl verify.Named<FailoverAct> for MessagingFailoverModel {
+    fn action_name(_m: Self, a: FailoverAct) -> str { wc_action_name(a) }
+}
+
+impl verify.Model<FailoverState, FailoverAct> for MessagingFailoverModel {
+    fn init(_m: Self, mut out: Vec<FailoverState>) {
+        out.push(wc_init_state())
+    }
+    fn actions(m: Self, s: FailoverState, mut out: Vec<FailoverAct>) {
+        wc_actions(m, s, mut out)
+    }
+    fn step(m: Self, s: FailoverState, a: FailoverAct) -> Option<FailoverState> {
+        wc_step(m, s, a)
+    }
+    fn check(_m: Self, s: FailoverState, mut broken: Vec<verify.FailureId>) {
+        wc_check(s, mut broken)
+    }
+}
+
+test "effect layers fence stale primary and survive ClientA crash plus clock jump" {
+    provide { ShardClock.JumpBackward(500u64), ShardTransport.ClientACrash(1u8) } {
+        let on_crashed_primary = dispatch_with_effects(1u8, 1u8, 1u8, QueueLane.Transactional, false)
+        assert on_crashed_primary == TransportOutcome.ShardCrashedUncertain
+
+        let zombie_after_failover = dispatch_with_effects(1u8, 1u8, 2u8, QueueLane.Transactional, false)
+        assert zombie_after_failover == TransportOutcome.FencedOutStaleEpoch
+
+        let standby_delivery = dispatch_with_effects(2u8, 2u8, 2u8, QueueLane.Transactional, false)
+        assert standby_delivery == TransportOutcome.Delivered
+    }
+
+    provide { ShardClock.JumpForward(9999999u64), ShardTransport.Healthy } {
+        let duplicate_blocked = dispatch_with_effects(2u8, 2u8, 2u8, QueueLane.Transactional, true)
+        assert duplicate_blocked == TransportOutcome.FencedOutStaleEpoch
+    }
+}
+
+test "messaging 2-lane failover FSM proves zero drops and zero double-sends across every reachable state" {
+    let sp = verify.spec<MessagingFailoverModel, FailoverState, FailoverAct>(MessagingFailoverModel {})
+    let space = sp.explore(.{ name: "messaging_failover_fsm" })
+    assert space.is_exhausted()
+    assert space.states_len() > 20u64
+}
+
+test "messaging failover FSM fail-first mutation gates catch all 4 injected bugs" {
+    let m_drop = verify.spec<MessagingFailoverModel, FailoverState, FailoverAct>(MessagingFailoverModel { bug_drop_tx_on_crash: true })
+        .try_explore(.{ name: "wc_mut_drop" })
+    let m_clk = verify.spec<MessagingFailoverModel, FailoverState, FailoverAct>(MessagingFailoverModel { bug_resend_on_clock_jump_without_reconcile: true })
+        .try_explore(.{ name: "wc_mut_clock_dup" })
+    let m_zmb = verify.spec<MessagingFailoverModel, FailoverState, FailoverAct>(MessagingFailoverModel { bug_allow_zombie_without_fence: true })
+        .try_explore(.{ name: "wc_mut_zombie" })
+    let m_lane = verify.spec<MessagingFailoverModel, FailoverState, FailoverAct>(MessagingFailoverModel { bug_promo_preempts_tx: true })
+        .try_explore(.{ name: "wc_mut_lane" })
+
+    verify.assert_all_break([
+        verify.breaks("drop_tx_on_crash", m_drop.verdict, .{ op: .Some("tx_durability"), kind: .Some(verify.FailureKind.Custom("dropped-transactional-message")) }),
+        verify.breaks("clock_jump_double_send", m_clk.verdict, .{ op: .Some("tx_idempotency"), kind: .Some(verify.FailureKind.Custom("double-send-transactional")) }),
+        verify.breaks("zombie_bypass_fence", m_zmb.verdict, .{ op: .Some("epoch_fence"), kind: .Some(verify.FailureKind.Custom("zombie-primary-bypassed-fence")) }),
+        verify.breaks("promo_preempts_tx", m_lane.verdict, .{ op: .Some("lane_isolation"), kind: .Some(verify.FailureKind.Custom("promo-preempted-transactional")) }),
+    ])
+}

@@ -1,0 +1,471 @@
+/// Fintech Payout, STP Terminal-State, Expired Cash-Payout, and Card Chargeback FSM.
+///
+/// Target toolchain: `anomalyco/blood` v0.0.23 (`pkg/verify` exhaustive BFS model checker).
+/// Classification: `LAB_ONLY` (internal formal verification; zero production/TLS/PHI surface).
+///
+/// Safety invariants proven across every reachable state (both SPEI/STP and Cash rails):
+///   (a) Fee is NEVER refunded on an expired cash payout.
+///   (b) A settled `LIQUIDADA` payout NEVER flips state except on a verified signed STP `DEVUELTA`.
+///   (c) Double-refund is unreachable across concurrent `cancelOperation` / `decideRisk` /
+///       `expireAuthorization` paths.
+///   (d) Any unresolved send (`Reserved`, `Enviada`, or unconfirmed `Expirada` cash code) blocks
+///       all refund paths.
+namespace blood_verify_patterns.fintech_payout
+
+@derive(Eq, Ord, Hash, Copy)
+pub enum PayoutRail {
+    SpeiStp,
+    Cash,
+}
+
+@derive(Eq, Ord, Hash, Copy)
+pub enum OperationStage {
+    EnProceso,
+    RevisionManual,
+    Dispersando,
+    Completed,
+    Refunded,
+    Disputed,
+}
+
+@derive(Eq, Ord, Hash, Copy)
+pub enum PayoutStatus {
+    NotSent,
+    Reserved,
+    Enviada,
+    ConfirmadaLiquidada,
+    Devuelta,
+    Expirada,
+    Cancelada,
+}
+
+@derive(Eq, Ord, Hash, Copy)
+pub enum ChargeStatus {
+    Authorized,
+    Captured,
+    RefundedPrincipalOnly,
+    RefundedFullWithFee,
+    ChargedBack,
+}
+
+@derive(Eq, Ord, Hash, Copy)
+pub struct PayoutState {
+    pub rail: PayoutRail,
+    pub op_stage: OperationStage,
+    pub payout: PayoutStatus,
+    pub charge: ChargeStatus,
+    pub fee_retained: bool,
+    pub fee_refunded: bool,
+    pub refund_count: u8,
+    pub stp_signed_return: bool,
+    pub send_unresolved: bool,
+    pub ever_liquidada: bool,
+    pub liquidada_flipped_unsigned: bool,
+    pub refund_while_unresolved: bool,
+    pub risk_case_opened: bool,
+}
+
+@derive(Eq, Ord, Hash, Copy)
+pub enum PayoutAct {
+    CaptureCharge,
+    ReserveSend,
+    DispatchSend,
+    ResolveSendNeverLeft,
+    StpSettleLiquidada,
+    StpReturnDevuelta { signed: bool },
+    ExpireCashPayout,
+    ConfirmCashUncashed,
+    CancelOperation,
+    DecideRiskRefund,
+    ExpireAuthorization,
+    CardChargeback,
+}
+
+/// Fault-injection toggles used exclusively by `verify.breaks` fail-first mutation gates.
+/// In the verified clean model every bug toggle is `false`.
+@derive(Copy)
+pub struct FintechPayoutModel {
+    pub bug_refund_fee_on_expiry: bool = false,
+    pub bug_allow_unsigned_stp_flip: bool = false,
+    pub bug_allow_concurrent_double_refund: bool = false,
+    pub bug_allow_refund_while_unresolved: bool = false,
+}
+
+pub fn payout_init_state(rail: PayoutRail) -> PayoutState {
+    PayoutState {
+        rail,
+        op_stage: OperationStage.EnProceso,
+        payout: PayoutStatus.NotSent,
+        charge: ChargeStatus.Authorized,
+        fee_retained: false,
+        fee_refunded: false,
+        refund_count: 0u8,
+        stp_signed_return: false,
+        send_unresolved: false,
+        ever_liquidada: false,
+        liquidada_flipped_unsigned: false,
+        refund_while_unresolved: false,
+        risk_case_opened: false,
+    }
+}
+
+pub fn payout_action_name(a: PayoutAct) -> str {
+    match a {
+        PayoutAct.CaptureCharge => "capture_charge",
+        PayoutAct.ReserveSend => "reserve_send",
+        PayoutAct.DispatchSend => "dispatch_send",
+        PayoutAct.ResolveSendNeverLeft => "resolve_send_never_left",
+        PayoutAct.StpSettleLiquidada => "stp_settle_liquidada",
+        PayoutAct.StpReturnDevuelta { signed } => if signed { "stp_return_devuelta_signed" } else { "stp_return_devuelta_unsigned" },
+        PayoutAct.ExpireCashPayout => "expire_cash_payout",
+        PayoutAct.ConfirmCashUncashed => "confirm_cash_uncashed",
+        PayoutAct.CancelOperation => "cancel_operation",
+        PayoutAct.DecideRiskRefund => "decide_risk_refund",
+        PayoutAct.ExpireAuthorization => "expire_authorization",
+        PayoutAct.CardChargeback => "clip_chargeback",
+    }
+}
+
+pub fn payout_actions(m: FintechPayoutModel, s: PayoutState, mut out: Vec<PayoutAct>) {
+    // 1. Capture authorized card/Card charge (locks platform fee).
+    if s.charge == ChargeStatus.Authorized && s.op_stage == OperationStage.EnProceso && s.refund_count == 0u8 {
+        out.push(PayoutAct.CaptureCharge)
+    }
+
+    // 2. Reserve dispersal send (mirrors domain/orchestrator.ts advance claim).
+    if s.charge == ChargeStatus.Captured && s.payout == PayoutStatus.NotSent && s.op_stage == OperationStage.EnProceso && s.refund_count == 0u8 {
+        out.push(PayoutAct.ReserveSend)
+    }
+
+    // 3. Dispatch send to STP or cash network.
+    if s.payout == PayoutStatus.Reserved && s.send_unresolved {
+        out.push(PayoutAct.DispatchSend)
+        out.push(PayoutAct.ResolveSendNeverLeft)
+    }
+
+    // 4. SPEI/STP settlement and return webhooks (both signed and unsigned probes).
+    if s.rail == PayoutRail.SpeiStp && s.payout == PayoutStatus.Enviada {
+        out.push(PayoutAct.StpSettleLiquidada)
+        out.push(PayoutAct.StpReturnDevuelta { signed: true })
+        out.push(PayoutAct.StpReturnDevuelta { signed: false })
+    }
+    if s.rail == PayoutRail.SpeiStp && s.payout == PayoutStatus.ConfirmadaLiquidada {
+        out.push(PayoutAct.StpReturnDevuelta { signed: true })
+        out.push(PayoutAct.StpReturnDevuelta { signed: false })
+    }
+
+    // 5. Cash payout expiration and uncashed reconciliation (mirrors expirations.ts + risk case).
+    if s.rail == PayoutRail.Cash && s.payout == PayoutStatus.Enviada {
+        out.push(PayoutAct.ExpireCashPayout)
+    }
+    if s.rail == PayoutRail.Cash && s.payout == PayoutStatus.Expirada && s.send_unresolved && s.risk_case_opened {
+        out.push(PayoutAct.ConfirmCashUncashed)
+    }
+
+    // 6. Concurrent refund/cancellation paths: cancelOperation, decideRiskRefund, expireAuthorization.
+    if s.op_stage == OperationStage.EnProceso || s.op_stage == OperationStage.RevisionManual || (m.bug_allow_concurrent_double_refund && s.op_stage == OperationStage.Refunded) || (m.bug_allow_refund_while_unresolved && s.send_unresolved) {
+        if s.charge == ChargeStatus.Captured || (m.bug_allow_concurrent_double_refund && s.charge == ChargeStatus.RefundedPrincipalOnly) {
+            out.push(PayoutAct.CancelOperation)
+        }
+    }
+    if s.op_stage == OperationStage.RevisionManual || (m.bug_allow_concurrent_double_refund && s.op_stage == OperationStage.Refunded) || (m.bug_allow_refund_while_unresolved && s.send_unresolved) {
+        if s.charge == ChargeStatus.Captured || (m.bug_allow_concurrent_double_refund && s.charge == ChargeStatus.RefundedPrincipalOnly) {
+            out.push(PayoutAct.DecideRiskRefund)
+        }
+    }
+    if s.charge == ChargeStatus.Authorized {
+        if s.op_stage == OperationStage.EnProceso || (m.bug_allow_concurrent_double_refund && s.op_stage == OperationStage.Refunded) {
+            out.push(PayoutAct.ExpireAuthorization)
+        }
+    }
+
+    // 7. Card chargeback can arrive once captured (must not flip LIQUIDADA or issue double-refund).
+    if s.charge == ChargeStatus.Captured {
+        out.push(PayoutAct.CardChargeback)
+    }
+}
+
+priv fn issue_refund(m: FintechPayoutModel, s: PayoutState, allow_in_en_proceso: bool) -> Option<PayoutState> {
+    let stage_ok: bool = if allow_in_en_proceso {
+        s.op_stage == OperationStage.EnProceso || s.op_stage == OperationStage.RevisionManual
+    } else {
+        s.op_stage == OperationStage.RevisionManual
+    }
+    if !stage_ok && !m.bug_allow_concurrent_double_refund && !m.bug_allow_refund_while_unresolved {
+        return Option.None
+    }
+    if s.payout == PayoutStatus.ConfirmadaLiquidada {
+        return Option.None
+    }
+    if s.send_unresolved && !m.bug_allow_refund_while_unresolved {
+        return Option.None
+    }
+    if s.refund_count > 0u8 && !m.bug_allow_concurrent_double_refund {
+        return Option.None
+    }
+    if s.refund_count >= 2u8 {
+        return Option.None
+    }
+
+    let is_expired_cash: bool = s.payout == PayoutStatus.Expirada
+    let refund_fee: bool = if is_expired_cash { m.bug_refund_fee_on_expiry } else { false }
+    let next_charge: ChargeStatus = if refund_fee {
+        ChargeStatus.RefundedFullWithFee
+    } else {
+        ChargeStatus.RefundedPrincipalOnly
+    }
+    let next_payout: PayoutStatus = if s.payout == PayoutStatus.NotSent {
+        PayoutStatus.Cancelada
+    } else {
+        s.payout
+    }
+    let next_count: u8 = s.refund_count + 1u8
+    Option.Some(PayoutState {
+        rail: s.rail,
+        op_stage: OperationStage.Refunded,
+        payout: next_payout,
+        charge: next_charge,
+        fee_retained: s.fee_retained && !refund_fee,
+        fee_refunded: s.fee_refunded || refund_fee,
+        refund_count: next_count,
+        stp_signed_return: s.stp_signed_return,
+        send_unresolved: s.send_unresolved,
+        ever_liquidada: s.ever_liquidada,
+        liquidada_flipped_unsigned: s.liquidada_flipped_unsigned,
+        refund_while_unresolved: s.refund_while_unresolved || s.send_unresolved,
+        risk_case_opened: s.risk_case_opened,
+    })
+}
+
+pub fn payout_step(m: FintechPayoutModel, s: PayoutState, a: PayoutAct) -> Option<PayoutState> {
+    match a {
+        PayoutAct.CaptureCharge => {
+            if s.charge != ChargeStatus.Authorized || s.op_stage != OperationStage.EnProceso || s.refund_count != 0u8 {
+                Option.None
+            } else {
+                Option.Some(PayoutState {
+                    charge: ChargeStatus.Captured,
+                    fee_retained: true,
+                    ..s
+                })
+            }
+        },
+        PayoutAct.ReserveSend => {
+            if s.charge != ChargeStatus.Captured || s.payout != PayoutStatus.NotSent || s.op_stage != OperationStage.EnProceso || s.refund_count != 0u8 {
+                Option.None
+            } else {
+                Option.Some(PayoutState {
+                    op_stage: OperationStage.Dispersando,
+                    payout: PayoutStatus.Reserved,
+                    send_unresolved: true,
+                    ..s
+                })
+            }
+        },
+        PayoutAct.DispatchSend => {
+            if s.payout != PayoutStatus.Reserved || !s.send_unresolved {
+                Option.None
+            } else {
+                Option.Some(PayoutState {
+                    payout: PayoutStatus.Enviada,
+                    send_unresolved: true,
+                    ..s
+                })
+            }
+        },
+        PayoutAct.ResolveSendNeverLeft => {
+            if s.payout != PayoutStatus.Reserved || !s.send_unresolved {
+                Option.None
+            } else {
+                Option.Some(PayoutState {
+                    op_stage: OperationStage.RevisionManual,
+                    payout: PayoutStatus.NotSent,
+                    send_unresolved: false,
+                    ..s
+                })
+            }
+        },
+        PayoutAct.StpSettleLiquidada => {
+            if s.rail != PayoutRail.SpeiStp || s.payout != PayoutStatus.Enviada {
+                Option.None
+            } else {
+                Option.Some(PayoutState {
+                    op_stage: OperationStage.Completed,
+                    payout: PayoutStatus.ConfirmadaLiquidada,
+                    send_unresolved: false,
+                    ever_liquidada: true,
+                    ..s
+                })
+            }
+        },
+        PayoutAct.StpReturnDevuelta { signed } => {
+            if s.rail != PayoutRail.SpeiStp {
+                Option.None
+            } else if s.payout == PayoutStatus.Enviada {
+                if !signed {
+                    Option.None
+                } else {
+                    Option.Some(PayoutState {
+                        op_stage: OperationStage.RevisionManual,
+                        payout: PayoutStatus.Devuelta,
+                        stp_signed_return: true,
+                        send_unresolved: false,
+                        ..s
+                    })
+                }
+            } else if s.payout == PayoutStatus.ConfirmadaLiquidada {
+                if signed {
+                    Option.Some(PayoutState {
+                        op_stage: OperationStage.RevisionManual,
+                        payout: PayoutStatus.Devuelta,
+                        stp_signed_return: true,
+                        send_unresolved: false,
+                        ..s
+                    })
+                } else if m.bug_allow_unsigned_stp_flip {
+                    Option.Some(PayoutState {
+                        op_stage: OperationStage.RevisionManual,
+                        payout: PayoutStatus.Devuelta,
+                        stp_signed_return: false,
+                        send_unresolved: false,
+                        liquidada_flipped_unsigned: true,
+                        ..s
+                    })
+                } else {
+                    Option.None
+                }
+            } else {
+                Option.None
+            }
+        },
+        PayoutAct.ExpireCashPayout => {
+            if s.rail != PayoutRail.Cash || s.payout != PayoutStatus.Enviada {
+                Option.None
+            } else {
+                // Silent expirada opens a bloqueo_operativo risk case and keeps send_unresolved
+                // true until staff/network confirm the code was never cashed.
+                Option.Some(PayoutState {
+                    op_stage: OperationStage.RevisionManual,
+                    payout: PayoutStatus.Expirada,
+                    send_unresolved: true,
+                    risk_case_opened: true,
+                    ..s
+                })
+            }
+        },
+        PayoutAct.ConfirmCashUncashed => {
+            if s.rail != PayoutRail.Cash || s.payout != PayoutStatus.Expirada || !s.send_unresolved || !s.risk_case_opened {
+                Option.None
+            } else {
+                Option.Some(PayoutState {
+                    op_stage: OperationStage.RevisionManual,
+                    send_unresolved: false,
+                    ..s
+                })
+            }
+        },
+        PayoutAct.CancelOperation => issue_refund(m, s, true),
+        PayoutAct.DecideRiskRefund => issue_refund(m, s, false),
+        PayoutAct.ExpireAuthorization => {
+            if s.charge != ChargeStatus.Authorized {
+                Option.None
+            } else if s.send_unresolved && !m.bug_allow_refund_while_unresolved {
+                Option.None
+            } else if s.refund_count > 0u8 && !m.bug_allow_concurrent_double_refund {
+                Option.None
+            } else if s.refund_count >= 2u8 {
+                Option.None
+            } else {
+                Option.Some(PayoutState {
+                    op_stage: OperationStage.Refunded,
+                    payout: PayoutStatus.Cancelada,
+                    charge: ChargeStatus.RefundedPrincipalOnly,
+                    refund_count: s.refund_count + 1u8,
+                    refund_while_unresolved: s.refund_while_unresolved || s.send_unresolved,
+                    ..s
+                })
+            }
+        },
+        PayoutAct.CardChargeback => {
+            if s.charge != ChargeStatus.Captured {
+                Option.None
+            } else {
+                // Chargeback moves charge to ChargedBack and opens risk review without flipping
+                // terminal LIQUIDADA payout or issuing a second refund.
+                Option.Some(PayoutState {
+                    op_stage: OperationStage.Disputed,
+                    charge: ChargeStatus.ChargedBack,
+                    risk_case_opened: true,
+                    ..s
+                })
+            }
+        },
+    }
+}
+
+pub fn payout_check(s: PayoutState, mut broken: Vec<verify.FailureId>) {
+    // Invariant (a): fee is NEVER refunded on an expired cash payout.
+    if s.payout == PayoutStatus.Expirada && (s.fee_refunded || s.charge == ChargeStatus.RefundedFullWithFee) {
+        broken.push(verify.FailureId.invariant("fee_policy", verify.FailureKind.Custom("fee-refunded-on-expired-payout")))
+    }
+
+    // Invariant (b): settled LIQUIDADA payout never flips except on signed STP return.
+    if s.liquidada_flipped_unsigned || (s.ever_liquidada && s.payout != PayoutStatus.ConfirmadaLiquidada && !(s.payout == PayoutStatus.Devuelta && s.stp_signed_return)) {
+        broken.push(verify.FailureId.invariant("stp_terminal", verify.FailureKind.Custom("liquidada-flipped-without-signed-stp-return")))
+    }
+
+    // Invariant (c): double-refund is unreachable across concurrent cancelOperation / decideRisk / expireAuthorization.
+    if s.refund_count > 1u8 {
+        broken.push(verify.FailureId.invariant("refund_guard", verify.FailureKind.Custom("double-refund-reachable")))
+    }
+
+    // Invariant (d): unresolved sends strictly block refunds.
+    if s.refund_while_unresolved || (s.send_unresolved && s.refund_count > 0u8) {
+        broken.push(verify.FailureId.invariant("send_lock", verify.FailureKind.Custom("refund-while-send-unresolved")))
+    }
+}
+
+impl verify.Named<PayoutAct> for FintechPayoutModel {
+    fn action_name(_m: Self, a: PayoutAct) -> str { payout_action_name(a) }
+}
+
+impl verify.Model<PayoutState, PayoutAct> for FintechPayoutModel {
+    fn init(_m: Self, mut out: Vec<PayoutState>) {
+        out.push(payout_init_state(PayoutRail.SpeiStp))
+        out.push(payout_init_state(PayoutRail.Cash))
+    }
+    fn actions(m: Self, s: PayoutState, mut out: Vec<PayoutAct>) {
+        payout_actions(m, s, mut out)
+    }
+    fn step(m: Self, s: PayoutState, a: PayoutAct) -> Option<PayoutState> {
+        payout_step(m, s, a)
+    }
+    fn check(_m: Self, s: PayoutState, mut broken: Vec<verify.FailureId>) {
+        payout_check(s, mut broken)
+    }
+}
+
+test "fintech payout FSM proves all 4 invariants across every reachable SPEI and Cash state" {
+    let sp = verify.spec<FintechPayoutModel, PayoutState, PayoutAct>(FintechPayoutModel {})
+    let space = sp.explore(.{ name: "fintech_payout_fsm" })
+    assert space.is_exhausted()
+    assert space.states_len() > 10u64
+}
+
+test "fintech payout FSM fail-first mutation gates catch all 4 injected bugs" {
+    let m_fee = verify.spec<FintechPayoutModel, PayoutState, PayoutAct>(FintechPayoutModel { bug_refund_fee_on_expiry: true })
+        .try_explore(.{ name: "payout_mut_fee" })
+    let m_stp = verify.spec<FintechPayoutModel, PayoutState, PayoutAct>(FintechPayoutModel { bug_allow_unsigned_stp_flip: true })
+        .try_explore(.{ name: "payout_mut_stp" })
+    let m_dbl = verify.spec<FintechPayoutModel, PayoutState, PayoutAct>(FintechPayoutModel { bug_allow_concurrent_double_refund: true })
+        .try_explore(.{ name: "payout_mut_double_refund" })
+    let m_unres = verify.spec<FintechPayoutModel, PayoutState, PayoutAct>(FintechPayoutModel { bug_allow_refund_while_unresolved: true })
+        .try_explore(.{ name: "payout_mut_unresolved" })
+
+    verify.assert_all_break([
+        verify.breaks("fee_refund_on_expiry", m_fee.verdict, .{ op: .Some("fee_policy"), kind: .Some(verify.FailureKind.Custom("fee-refunded-on-expired-payout")) }),
+        verify.breaks("unsigned_stp_flip", m_stp.verdict, .{ op: .Some("stp_terminal"), kind: .Some(verify.FailureKind.Custom("liquidada-flipped-without-signed-stp-return")) }),
+        verify.breaks("concurrent_double_refund", m_dbl.verdict, .{ op: .Some("refund_guard"), kind: .Some(verify.FailureKind.Custom("double-refund-reachable")) }),
+        verify.breaks("refund_while_unresolved", m_unres.verdict, .{ op: .Some("send_lock"), kind: .Some(verify.FailureKind.Custom("refund-while-send-unresolved")) }),
+    ])
+}

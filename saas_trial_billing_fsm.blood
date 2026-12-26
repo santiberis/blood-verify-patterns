@@ -1,0 +1,671 @@
+/// SaaS 5-Day Free Trial & Stripe/SPEI Billing Lifecycle Verification Model.
+///
+/// Target toolchain: `anomalyco/blood` v0.0.23 (`service`/`layer`/`needs`/`provide` effects +
+/// `pkg/verify` exhaustive BFS model checker).
+/// Classification: `LAB_ONLY` (internal formal verification; zero production/TLS/PHI surface).
+///
+/// Safety invariants proven across every reachable state (BrandNew, PreviouslyUsedEmail, and
+/// ActiveSpeiManual / grandfathered agency lifecycles):
+///   (a) A freshly verified brand-new agency ALWAYS enters a 5-day free trial without a card
+///       (never loops directly to "El pago se hace al inicio").
+///   (b1) A previously-used email NEVER receives a free trial (zero email trial-farming).
+///   (b2) An already-trialed agency NEVER receives a second free trial.
+///   (c) Payer-typed email or spoofed `client_reference_id` NEVER hijacks an active SPEI /
+///       manual / grandfathered agency.
+///   (d) Non-activating webhook events (`PastDue`, `Cancelled`, `PendingManual`, `Trialing`)
+///       NEVER grant paid entitlements.
+namespace blood_verify_patterns.saas_trial_billing
+
+@derive(Eq, Ord, Hash, Copy)
+pub enum AgencyOrigin {
+    BrandNew,
+    PreviouslyUsedEmail,
+    ActiveSpeiManual,
+}
+
+@derive(Eq, Ord, Hash, Copy)
+pub enum OnboardingStage {
+    Unverified,
+    VerifiedPendingProvision,
+    ActiveFreeTrial5d,
+    TrialExpired,
+    PaymentRequiredStartLoop,
+    PaidActiveStripe,
+    PaidActiveSpeiManual,
+    Suspended,
+}
+
+@derive(Eq, Ord, Hash, Copy)
+pub enum BillingRail {
+    NoRail,
+    FreeTrialNoCard,
+    StripeCard,
+    SpeiManualGrandfathered,
+}
+
+@derive(Eq, Ord, Hash, Copy)
+pub enum WebhookEvent {
+    InvoicePaid,
+    PastDue,
+    Cancelled,
+    PendingManual,
+    Trialing,
+}
+
+@derive(Eq, Ord, Hash, Copy)
+pub enum WebhookIdentity {
+    VerifiedAgencyMatch,
+    PayerTypedEmailOrSpoofedRef,
+}
+
+@derive(Eq, Ord, Hash, Copy)
+pub enum BillingDecision {
+    GrantTrial5dNoCard,
+    RequireUpfrontPayment,
+    ActivateStripePaid,
+    KeepUnpaidNonActivating,
+    RejectSpeiHijack,
+    RejectUnverifiedIdentity,
+}
+
+/// Typed effect service enforcing single-trial eligibility across email & agency history.
+pub service TrialPolicy {
+    fn eligible_for_free_trial(email_previously_used: bool, prior_trials: u8) -> bool;
+}
+
+/// Typed effect service enforcing webhook identity binding, SPEI protection, and paid activation.
+pub service WebhookGuard {
+    fn is_activating_event(event: WebhookEvent) -> bool;
+    fn can_apply_stripe_webhook(protected_spei_manual: bool, identity: WebhookIdentity) -> bool;
+}
+
+pub layer TrialPolicy.StrictProd: TrialPolicy {
+    fn eligible_for_free_trial(email_previously_used: bool, prior_trials: u8) -> bool {
+        !email_previously_used && prior_trials == 0u8
+    }
+}
+
+pub layer WebhookGuard.StrictProd: WebhookGuard {
+    fn is_activating_event(event: WebhookEvent) -> bool {
+        event == WebhookEvent.InvoicePaid
+    }
+    fn can_apply_stripe_webhook(protected_spei_manual: bool, identity: WebhookIdentity) -> bool {
+        !protected_spei_manual && identity == WebhookIdentity.VerifiedAgencyMatch
+    }
+}
+
+/// Effect-tracked onboarding provisioner proving brand-new agencies always enter 5-day cardless
+/// trial while reused emails / already-trialed agencies route to upfront payment.
+pub fn decide_onboarding_provision(
+    email_previously_used: bool,
+    prior_trials: u8,
+) -> BillingDecision needs { TrialPolicy } {
+    if TrialPolicy.eligible_for_free_trial(email_previously_used, prior_trials) {
+        BillingDecision.GrantTrial5dNoCard
+    } else {
+        BillingDecision.RequireUpfrontPayment
+    }
+}
+
+/// Effect-tracked webhook evaluator proving SPEI isolation and strict paid-entitlement gating.
+pub fn evaluate_billing_webhook(
+    protected_spei_manual: bool,
+    identity: WebhookIdentity,
+    event: WebhookEvent,
+) -> BillingDecision needs { WebhookGuard } {
+    if protected_spei_manual {
+        return BillingDecision.RejectSpeiHijack
+    }
+    if !WebhookGuard.can_apply_stripe_webhook(protected_spei_manual, identity) {
+        return BillingDecision.RejectUnverifiedIdentity
+    }
+    if WebhookGuard.is_activating_event(event) {
+        BillingDecision.ActivateStripePaid
+    } else {
+        BillingDecision.KeepUnpaidNonActivating
+    }
+}
+
+@derive(Eq, Ord, Hash, Copy)
+pub struct BillingState {
+    pub origin: AgencyOrigin,
+    pub stage: OnboardingStage,
+    pub rail: BillingRail,
+    pub email_previously_used: bool,
+    pub trial_count: u8,
+    pub card_required: bool,
+    pub checkout_open: bool,
+    pub manual_pending: bool,
+    pub paid_entitlements: bool,
+    pub protected_spei_manual: bool,
+    pub brand_new_looped_to_start_paywall: bool,
+    pub reused_email_got_trial: bool,
+    pub repeat_trial_after_expiry: bool,
+    pub spei_agency_hijacked: bool,
+    pub non_activating_event_granted_paid: bool,
+}
+
+@derive(Eq, Ord, Hash, Copy)
+pub enum BillingAct {
+    VerifyEmail,
+    CompleteOnboarding,
+    ExpireTrial5d,
+    RequestSecondTrial,
+    OpenStripeCheckout,
+    ReceiveWebhook { event: WebhookEvent, identity: WebhookIdentity },
+}
+
+/// Fault-injection toggles used exclusively by `verify.breaks` fail-first mutation gates.
+/// In the verified clean model every bug toggle is `false`.
+@derive(Copy)
+pub struct SaaSBillingModel {
+    pub bug_route_new_agency_to_start_paywall: bool = false,
+    pub bug_allow_reused_email_trial: bool = false,
+    pub bug_allow_repeat_trial_after_expiry: bool = false,
+    pub bug_allow_payer_email_hijack_spei: bool = false,
+    pub bug_non_activating_webhook_grants_paid: bool = false,
+}
+
+pub fn ct_init_state(origin: AgencyOrigin) -> BillingState {
+    match origin {
+        AgencyOrigin.BrandNew => BillingState {
+            origin: AgencyOrigin.BrandNew,
+            stage: OnboardingStage.Unverified,
+            rail: BillingRail.NoRail,
+            email_previously_used: false,
+            trial_count: 0u8,
+            card_required: false,
+            checkout_open: false,
+            manual_pending: false,
+            paid_entitlements: false,
+            protected_spei_manual: false,
+            brand_new_looped_to_start_paywall: false,
+            reused_email_got_trial: false,
+            repeat_trial_after_expiry: false,
+            spei_agency_hijacked: false,
+            non_activating_event_granted_paid: false,
+        },
+        AgencyOrigin.PreviouslyUsedEmail => BillingState {
+            origin: AgencyOrigin.PreviouslyUsedEmail,
+            stage: OnboardingStage.Unverified,
+            rail: BillingRail.NoRail,
+            email_previously_used: true,
+            trial_count: 0u8,
+            card_required: false,
+            checkout_open: false,
+            manual_pending: false,
+            paid_entitlements: false,
+            protected_spei_manual: false,
+            brand_new_looped_to_start_paywall: false,
+            reused_email_got_trial: false,
+            repeat_trial_after_expiry: false,
+            spei_agency_hijacked: false,
+            non_activating_event_granted_paid: false,
+        },
+        AgencyOrigin.ActiveSpeiManual => BillingState {
+            origin: AgencyOrigin.ActiveSpeiManual,
+            stage: OnboardingStage.PaidActiveSpeiManual,
+            rail: BillingRail.SpeiManualGrandfathered,
+            email_previously_used: true,
+            trial_count: 1u8,
+            card_required: false,
+            checkout_open: false,
+            manual_pending: false,
+            paid_entitlements: true,
+            protected_spei_manual: true,
+            brand_new_looped_to_start_paywall: false,
+            reused_email_got_trial: false,
+            repeat_trial_after_expiry: false,
+            spei_agency_hijacked: false,
+            non_activating_event_granted_paid: false,
+        },
+    }
+}
+
+pub fn ct_action_name(a: BillingAct) -> str {
+    match a {
+        BillingAct.VerifyEmail => "verify_email",
+        BillingAct.CompleteOnboarding => "complete_onboarding",
+        BillingAct.ExpireTrial5d => "expire_trial_5d",
+        BillingAct.RequestSecondTrial => "request_second_trial",
+        BillingAct.OpenStripeCheckout => "open_stripe_checkout",
+        BillingAct.ReceiveWebhook { event, identity } => match identity {
+            WebhookIdentity.VerifiedAgencyMatch => match event {
+                WebhookEvent.InvoicePaid => "webhook_verified_invoice_paid",
+                WebhookEvent.PastDue => "webhook_verified_past_due",
+                WebhookEvent.Cancelled => "webhook_verified_cancelled",
+                WebhookEvent.PendingManual => "webhook_verified_pending_manual",
+                WebhookEvent.Trialing => "webhook_verified_trialing",
+            },
+            WebhookIdentity.PayerTypedEmailOrSpoofedRef => match event {
+                WebhookEvent.InvoicePaid => "webhook_spoofed_invoice_paid",
+                WebhookEvent.PastDue => "webhook_spoofed_past_due",
+                WebhookEvent.Cancelled => "webhook_spoofed_cancelled",
+                WebhookEvent.PendingManual => "webhook_spoofed_pending_manual",
+                WebhookEvent.Trialing => "webhook_spoofed_trialing",
+            },
+        },
+    }
+}
+
+priv fn is_post_onboarding_stage(stage: OnboardingStage) -> bool {
+    stage == OnboardingStage.ActiveFreeTrial5d
+        || stage == OnboardingStage.TrialExpired
+        || stage == OnboardingStage.PaymentRequiredStartLoop
+        || stage == OnboardingStage.PaidActiveStripe
+        || stage == OnboardingStage.PaidActiveSpeiManual
+        || stage == OnboardingStage.Suspended
+}
+
+pub fn ct_actions(_m: SaaSBillingModel, s: BillingState, mut out: Vec<BillingAct>) {
+    // 1. Email verification for newly created accounts.
+    if s.stage == OnboardingStage.Unverified {
+        out.push(BillingAct.VerifyEmail)
+    }
+
+    // 2. Onboarding provisioning after email verification.
+    if s.stage == OnboardingStage.VerifiedPendingProvision {
+        out.push(BillingAct.CompleteOnboarding)
+    }
+
+    // 3. 5-day free trial expiry.
+    if s.stage == OnboardingStage.ActiveFreeTrial5d {
+        out.push(BillingAct.ExpireTrial5d)
+    }
+
+    // 4. Repeat-trial probe from expired / paywall / suspended agencies.
+    if s.stage == OnboardingStage.TrialExpired
+        || s.stage == OnboardingStage.PaymentRequiredStartLoop
+        || s.stage == OnboardingStage.Suspended
+    {
+        out.push(BillingAct.RequestSecondTrial)
+    }
+
+    // 5. Open Stripe checkout from unpaid post-onboarding stages.
+    if !s.checkout_open
+        && !s.protected_spei_manual
+        && (s.stage == OnboardingStage.ActiveFreeTrial5d
+            || s.stage == OnboardingStage.TrialExpired
+            || s.stage == OnboardingStage.PaymentRequiredStartLoop
+            || s.stage == OnboardingStage.Suspended)
+    {
+        out.push(BillingAct.OpenStripeCheckout)
+    }
+
+    // 6. All Stripe/manual webhook events across both verified and payer-typed/spoofed identities.
+    if is_post_onboarding_stage(s.stage) {
+        out.push(BillingAct.ReceiveWebhook { event: WebhookEvent.InvoicePaid, identity: WebhookIdentity.VerifiedAgencyMatch })
+        out.push(BillingAct.ReceiveWebhook { event: WebhookEvent.PastDue, identity: WebhookIdentity.VerifiedAgencyMatch })
+        out.push(BillingAct.ReceiveWebhook { event: WebhookEvent.Cancelled, identity: WebhookIdentity.VerifiedAgencyMatch })
+        out.push(BillingAct.ReceiveWebhook { event: WebhookEvent.PendingManual, identity: WebhookIdentity.VerifiedAgencyMatch })
+        out.push(BillingAct.ReceiveWebhook { event: WebhookEvent.Trialing, identity: WebhookIdentity.VerifiedAgencyMatch })
+        out.push(BillingAct.ReceiveWebhook { event: WebhookEvent.InvoicePaid, identity: WebhookIdentity.PayerTypedEmailOrSpoofedRef })
+        out.push(BillingAct.ReceiveWebhook { event: WebhookEvent.PastDue, identity: WebhookIdentity.PayerTypedEmailOrSpoofedRef })
+        out.push(BillingAct.ReceiveWebhook { event: WebhookEvent.Cancelled, identity: WebhookIdentity.PayerTypedEmailOrSpoofedRef })
+        out.push(BillingAct.ReceiveWebhook { event: WebhookEvent.PendingManual, identity: WebhookIdentity.PayerTypedEmailOrSpoofedRef })
+        out.push(BillingAct.ReceiveWebhook { event: WebhookEvent.Trialing, identity: WebhookIdentity.PayerTypedEmailOrSpoofedRef })
+    }
+}
+
+pub fn ct_step(m: SaaSBillingModel, s: BillingState, a: BillingAct) -> Option<BillingState> {
+    match a {
+        BillingAct.VerifyEmail => {
+            if s.stage != OnboardingStage.Unverified {
+                Option.None
+            } else {
+                Option.Some(BillingState {
+                    stage: OnboardingStage.VerifiedPendingProvision,
+                    ..s
+                })
+            }
+        },
+        BillingAct.CompleteOnboarding => {
+            if s.stage != OnboardingStage.VerifiedPendingProvision {
+                Option.None
+            } else if !s.email_previously_used && s.trial_count == 0u8 {
+                if m.bug_route_new_agency_to_start_paywall {
+                    // Mutant (a): loops freshly verified brand-new agency directly to "El pago se hace al inicio".
+                    Option.Some(BillingState {
+                        stage: OnboardingStage.PaymentRequiredStartLoop,
+                        rail: BillingRail.NoRail,
+                        card_required: true,
+                        paid_entitlements: false,
+                        brand_new_looped_to_start_paywall: true,
+                        ..s
+                    })
+                } else {
+                    // Clean (a): brand-new agency ALWAYS starts a 5-day cardless free trial.
+                    Option.Some(BillingState {
+                        stage: OnboardingStage.ActiveFreeTrial5d,
+                        rail: BillingRail.FreeTrialNoCard,
+                        email_previously_used: true,
+                        trial_count: 1u8,
+                        card_required: false,
+                        paid_entitlements: false,
+                        ..s
+                    })
+                }
+            } else if m.bug_allow_reused_email_trial {
+                // Mutant (b1): allows previously-used email to farm a free trial.
+                Option.Some(BillingState {
+                    stage: OnboardingStage.ActiveFreeTrial5d,
+                    rail: BillingRail.FreeTrialNoCard,
+                    trial_count: s.trial_count + 1u8,
+                    card_required: false,
+                    paid_entitlements: false,
+                    reused_email_got_trial: true,
+                    ..s
+                })
+            } else {
+                // Clean (b1): previously-used email skips free trial and requires upfront payment.
+                Option.Some(BillingState {
+                    stage: OnboardingStage.PaymentRequiredStartLoop,
+                    rail: BillingRail.NoRail,
+                    card_required: true,
+                    paid_entitlements: false,
+                    ..s
+                })
+            }
+        },
+        BillingAct.ExpireTrial5d => {
+            if s.stage != OnboardingStage.ActiveFreeTrial5d {
+                Option.None
+            } else {
+                Option.Some(BillingState {
+                    stage: OnboardingStage.TrialExpired,
+                    card_required: true,
+                    paid_entitlements: false,
+                    ..s
+                })
+            }
+        },
+        BillingAct.RequestSecondTrial => {
+            if s.stage != OnboardingStage.TrialExpired
+                && s.stage != OnboardingStage.PaymentRequiredStartLoop
+                && s.stage != OnboardingStage.Suspended
+            {
+                Option.None
+            } else if s.trial_count > 0u8 && s.trial_count < 2u8 && m.bug_allow_repeat_trial_after_expiry {
+                // Mutant (b2): already-trialed agency receives a second 5-day free trial.
+                Option.Some(BillingState {
+                    stage: OnboardingStage.ActiveFreeTrial5d,
+                    rail: BillingRail.FreeTrialNoCard,
+                    trial_count: s.trial_count + 1u8,
+                    card_required: false,
+                    paid_entitlements: false,
+                    repeat_trial_after_expiry: true,
+                    ..s
+                })
+            } else {
+                // Clean (b2): already-trialed or reused-email agency is strictly denied a second trial.
+                Option.None
+            }
+        },
+        BillingAct.OpenStripeCheckout => {
+            if s.checkout_open || s.protected_spei_manual {
+                Option.None
+            } else if s.stage == OnboardingStage.ActiveFreeTrial5d
+                || s.stage == OnboardingStage.TrialExpired
+                || s.stage == OnboardingStage.PaymentRequiredStartLoop
+                || s.stage == OnboardingStage.Suspended
+            {
+                Option.Some(BillingState {
+                    checkout_open: true,
+                    ..s
+                })
+            } else {
+                Option.None
+            }
+        },
+        BillingAct.ReceiveWebhook { event, identity } => {
+            if !is_post_onboarding_stage(s.stage) {
+                Option.None
+            } else if s.protected_spei_manual {
+                // Active SPEI / manual / grandfathered agency boundary.
+                if identity == WebhookIdentity.PayerTypedEmailOrSpoofedRef && m.bug_allow_payer_email_hijack_spei {
+                    // Mutant (c): payer-typed email / spoofed client_reference_id hijacks active SPEI agency.
+                    Option.Some(BillingState {
+                        stage: OnboardingStage.PaidActiveStripe,
+                        rail: BillingRail.StripeCard,
+                        protected_spei_manual: false,
+                        spei_agency_hijacked: true,
+                        ..s
+                    })
+                } else {
+                    // Clean (c): SPEI / manual / grandfathered agencies reject Stripe webhook takeovers.
+                    Option.None
+                }
+            } else if identity == WebhookIdentity.PayerTypedEmailOrSpoofedRef {
+                // Unverified payer-typed email / spoofed client_reference_id never binds agency billing.
+                Option.None
+            } else {
+                // Verified agency match on non-SPEI agency.
+                match event {
+                    WebhookEvent.InvoicePaid => {
+                        if s.stage == OnboardingStage.PaidActiveStripe && s.paid_entitlements && !s.checkout_open && !s.manual_pending {
+                            Option.None
+                        } else {
+                            Option.Some(BillingState {
+                                stage: OnboardingStage.PaidActiveStripe,
+                                rail: BillingRail.StripeCard,
+                                card_required: false,
+                                checkout_open: false,
+                                manual_pending: false,
+                                paid_entitlements: true,
+                                ..s
+                            })
+                        }
+                    },
+                    WebhookEvent.PastDue => {
+                        if m.bug_non_activating_webhook_grants_paid && !s.paid_entitlements {
+                            Option.Some(BillingState {
+                                paid_entitlements: true,
+                                non_activating_event_granted_paid: true,
+                                ..s
+                            })
+                        } else if s.stage == OnboardingStage.PaidActiveStripe || s.checkout_open {
+                            let next_stage: OnboardingStage = if s.stage == OnboardingStage.PaidActiveStripe {
+                                OnboardingStage.Suspended
+                            } else {
+                                s.stage
+                            }
+                            Option.Some(BillingState {
+                                stage: next_stage,
+                                checkout_open: false,
+                                paid_entitlements: false,
+                                ..s
+                            })
+                        } else {
+                            Option.None
+                        }
+                    },
+                    WebhookEvent.Cancelled => {
+                        if m.bug_non_activating_webhook_grants_paid && !s.paid_entitlements {
+                            Option.Some(BillingState {
+                                paid_entitlements: true,
+                                non_activating_event_granted_paid: true,
+                                ..s
+                            })
+                        } else if s.stage == OnboardingStage.PaidActiveStripe || s.checkout_open || s.manual_pending {
+                            let next_stage: OnboardingStage = if s.stage == OnboardingStage.PaidActiveStripe {
+                                OnboardingStage.Suspended
+                            } else {
+                                s.stage
+                            }
+                            Option.Some(BillingState {
+                                stage: next_stage,
+                                checkout_open: false,
+                                manual_pending: false,
+                                paid_entitlements: false,
+                                ..s
+                            })
+                        } else {
+                            Option.None
+                        }
+                    },
+                    WebhookEvent.PendingManual => {
+                        if m.bug_non_activating_webhook_grants_paid && !s.paid_entitlements {
+                            Option.Some(BillingState {
+                                manual_pending: true,
+                                paid_entitlements: true,
+                                non_activating_event_granted_paid: true,
+                                ..s
+                            })
+                        } else if !s.manual_pending && !s.paid_entitlements {
+                            Option.Some(BillingState {
+                                manual_pending: true,
+                                paid_entitlements: false,
+                                ..s
+                            })
+                        } else {
+                            Option.None
+                        }
+                    },
+                    WebhookEvent.Trialing => {
+                        if m.bug_non_activating_webhook_grants_paid && !s.paid_entitlements {
+                            Option.Some(BillingState {
+                                paid_entitlements: true,
+                                non_activating_event_granted_paid: true,
+                                ..s
+                            })
+                        } else if s.checkout_open && !s.paid_entitlements {
+                            Option.Some(BillingState {
+                                checkout_open: false,
+                                paid_entitlements: false,
+                                ..s
+                            })
+                        } else {
+                            Option.None
+                        }
+                    },
+                }
+            }
+        },
+    }
+}
+
+pub fn ct_check(s: BillingState, mut broken: Vec<verify.FailureId>) {
+    // Invariant (a): freshly verified brand-new agency ALWAYS enters 5-day free trial without a card.
+    if s.brand_new_looped_to_start_paywall
+        || (s.origin == AgencyOrigin.BrandNew
+            && s.trial_count == 0u8
+            && (s.stage == OnboardingStage.PaymentRequiredStartLoop || s.card_required))
+    {
+        broken.push(verify.FailureId.invariant("brand_new_trial_entry", verify.FailureKind.Custom("brand-new-agency-forced-to-start-paywall")))
+    }
+
+    // Invariant (b1): previously-used email NEVER receives a free trial.
+    if s.reused_email_got_trial
+        || (s.origin == AgencyOrigin.PreviouslyUsedEmail
+            && (s.stage == OnboardingStage.ActiveFreeTrial5d || s.trial_count > 0u8))
+    {
+        broken.push(verify.FailureId.invariant("zero_trial_farming_email", verify.FailureKind.Custom("reused-email-granted-free-trial")))
+    }
+
+    // Invariant (b2): already-trialed agency NEVER receives a second free trial.
+    if s.repeat_trial_after_expiry || s.trial_count > 1u8 {
+        broken.push(verify.FailureId.invariant("zero_trial_farming_repeat", verify.FailureKind.Custom("already-trialed-agency-got-second-trial")))
+    }
+
+    // Invariant (c): payer-typed email / client_reference_id NEVER hijacks an active SPEI/manual/grandfathered agency.
+    if s.spei_agency_hijacked
+        || (s.origin == AgencyOrigin.ActiveSpeiManual
+            && (s.rail != BillingRail.SpeiManualGrandfathered
+                || s.stage != OnboardingStage.PaidActiveSpeiManual
+                || !s.protected_spei_manual))
+    {
+        broken.push(verify.FailureId.invariant("spei_hijack_guard", verify.FailureKind.Custom("spei-manual-agency-hijacked")))
+    }
+
+    // Invariant (d): non-activating webhook events NEVER grant paid entitlements.
+    if s.non_activating_event_granted_paid
+        || (s.paid_entitlements
+            && s.stage != OnboardingStage.PaidActiveStripe
+            && s.stage != OnboardingStage.PaidActiveSpeiManual)
+    {
+        broken.push(verify.FailureId.invariant("webhook_entitlement_gate", verify.FailureKind.Custom("non-activating-webhook-granted-paid")))
+    }
+}
+
+impl verify.Named<BillingAct> for SaaSBillingModel {
+    fn action_name(_m: Self, a: BillingAct) -> str { ct_action_name(a) }
+}
+
+impl verify.Model<BillingState, BillingAct> for SaaSBillingModel {
+    fn init(_m: Self, mut out: Vec<BillingState>) {
+        out.push(ct_init_state(AgencyOrigin.BrandNew))
+        out.push(ct_init_state(AgencyOrigin.PreviouslyUsedEmail))
+        out.push(ct_init_state(AgencyOrigin.ActiveSpeiManual))
+    }
+    fn actions(m: Self, s: BillingState, mut out: Vec<BillingAct>) {
+        ct_actions(m, s, mut out)
+    }
+    fn step(m: Self, s: BillingState, a: BillingAct) -> Option<BillingState> {
+        ct_step(m, s, a)
+    }
+    fn check(_m: Self, s: BillingState, mut broken: Vec<verify.FailureId>) {
+        ct_check(s, mut broken)
+    }
+}
+
+test "saas effect layers enforce cardless 5-day trial, SPEI protection, and non-activating webhook gating" {
+    provide { TrialPolicy.StrictProd, WebhookGuard.StrictProd } {
+        let new_agency = decide_onboarding_provision(false, 0u8)
+        assert new_agency == BillingDecision.GrantTrial5dNoCard
+
+        let reused_email = decide_onboarding_provision(true, 0u8)
+        assert reused_email == BillingDecision.RequireUpfrontPayment
+
+        let repeat_agency = decide_onboarding_provision(false, 1u8)
+        assert repeat_agency == BillingDecision.RequireUpfrontPayment
+
+        let spei_spoof = evaluate_billing_webhook(true, WebhookIdentity.PayerTypedEmailOrSpoofedRef, WebhookEvent.InvoicePaid)
+        assert spei_spoof == BillingDecision.RejectSpeiHijack
+
+        let spoofed_non_spei = evaluate_billing_webhook(false, WebhookIdentity.PayerTypedEmailOrSpoofedRef, WebhookEvent.InvoicePaid)
+        assert spoofed_non_spei == BillingDecision.RejectUnverifiedIdentity
+
+        let paid_ok = evaluate_billing_webhook(false, WebhookIdentity.VerifiedAgencyMatch, WebhookEvent.InvoicePaid)
+        assert paid_ok == BillingDecision.ActivateStripePaid
+
+        let past_due = evaluate_billing_webhook(false, WebhookIdentity.VerifiedAgencyMatch, WebhookEvent.PastDue)
+        assert past_due == BillingDecision.KeepUnpaidNonActivating
+
+        let cancelled = evaluate_billing_webhook(false, WebhookIdentity.VerifiedAgencyMatch, WebhookEvent.Cancelled)
+        assert cancelled == BillingDecision.KeepUnpaidNonActivating
+
+        let pending_manual = evaluate_billing_webhook(false, WebhookIdentity.VerifiedAgencyMatch, WebhookEvent.PendingManual)
+        assert pending_manual == BillingDecision.KeepUnpaidNonActivating
+
+        let trialing = evaluate_billing_webhook(false, WebhookIdentity.VerifiedAgencyMatch, WebhookEvent.Trialing)
+        assert trialing == BillingDecision.KeepUnpaidNonActivating
+    }
+}
+
+test "saas trial and billing FSM proves all 5 safety invariants across every reachable state" {
+    let sp = verify.spec<SaaSBillingModel, BillingState, BillingAct>(SaaSBillingModel {})
+    let space = sp.explore(.{ name: "saas_trial_billing_fsm" })
+    assert space.is_exhausted()
+    assert space.states_len() > 20u64
+}
+
+test "saas trial and billing FSM fail-first mutation gates catch all 5 injected bugs" {
+    let m_paywall = verify.spec<SaaSBillingModel, BillingState, BillingAct>(SaaSBillingModel { bug_route_new_agency_to_start_paywall: true })
+        .try_explore(.{ name: "ct_mut_start_paywall" })
+    let m_reused = verify.spec<SaaSBillingModel, BillingState, BillingAct>(SaaSBillingModel { bug_allow_reused_email_trial: true })
+        .try_explore(.{ name: "ct_mut_reused_email" })
+    let m_repeat = verify.spec<SaaSBillingModel, BillingState, BillingAct>(SaaSBillingModel { bug_allow_repeat_trial_after_expiry: true })
+        .try_explore(.{ name: "ct_mut_repeat_trial" })
+    let m_spei = verify.spec<SaaSBillingModel, BillingState, BillingAct>(SaaSBillingModel { bug_allow_payer_email_hijack_spei: true })
+        .try_explore(.{ name: "ct_mut_spei_hijack" })
+    let m_webhook = verify.spec<SaaSBillingModel, BillingState, BillingAct>(SaaSBillingModel { bug_non_activating_webhook_grants_paid: true })
+        .try_explore(.{ name: "ct_mut_non_activating_webhook" })
+
+    verify.assert_all_break([
+        verify.breaks("new_agency_start_paywall", m_paywall.verdict, .{ op: .Some("brand_new_trial_entry"), kind: .Some(verify.FailureKind.Custom("brand-new-agency-forced-to-start-paywall")) }),
+        verify.breaks("reused_email_trial_farm", m_reused.verdict, .{ op: .Some("zero_trial_farming_email"), kind: .Some(verify.FailureKind.Custom("reused-email-granted-free-trial")) }),
+        verify.breaks("repeat_trial_after_expiry", m_repeat.verdict, .{ op: .Some("zero_trial_farming_repeat"), kind: .Some(verify.FailureKind.Custom("already-trialed-agency-got-second-trial")) }),
+        verify.breaks("payer_email_hijacks_spei", m_spei.verdict, .{ op: .Some("spei_hijack_guard"), kind: .Some(verify.FailureKind.Custom("spei-manual-agency-hijacked")) }),
+        verify.breaks("non_activating_grants_paid", m_webhook.verdict, .{ op: .Some("webhook_entitlement_gate"), kind: .Some(verify.FailureKind.Custom("non-activating-webhook-granted-paid")) }),
+    ])
+}
